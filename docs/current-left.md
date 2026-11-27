@@ -1,3 +1,14 @@
+## Local POS follow-up — recipe picker cleanup (26 November 2026)
+
+- [x] Hide generated option-ID and base markers in recipe picker labels while
+  preserving internal recipe names for stable uniqueness.
+- [x] Include recipe-to-menu-product links in the inventory recipe read and
+  omit recipes linked only to inactive/archived products from ingredient
+  selectors. Standalone reusable recipes and recipes linked to active products
+  remain selectable.
+- Left: focused local regression and browser acceptance. The VPS has not been
+  deployed from this change.
+
 ## Local delivery — stock-count quantities and purchase item selection (26 November 2026)
 
 - [x] Refresh the displayed stock quantity and untouched count inputs after a
