@@ -791,7 +791,65 @@ async function validateRecipe(tx: Tx, input: RecipeInput) {
     } else if (!await tx.recipe.findFirst({ where: { id: component.nestedRecipeId, isActive: true, archivedAt: null } })) fail(422, ErrorCodes.BUSINESS_RULE_VIOLATION, "A recipe references an unavailable nested recipe.");
   }
 }
-export async function listRecipes(prisma: PrismaClient) { return Promise.all((await prisma.recipe.findMany({ orderBy: { name: "asc" }, include: { components: { orderBy: [{ displayOrder: "asc" }, { id: "asc" }] } } })).map((row) => recipeDto(prisma, row))); }
+function jsonRecordArray(value: unknown): Array<Record<string, unknown>> {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is Record<string, unknown> => typeof entry === "object" && entry !== null && !Array.isArray(entry))
+    : [];
+}
+
+export async function listRecipes(prisma: PrismaClient) {
+  const [rows, costingConfigurations] = await Promise.all([
+    prisma.recipe.findMany({
+      orderBy: { name: "asc" },
+      include: {
+        components: { orderBy: [{ displayOrder: "asc" }, { id: "asc" }] },
+        productCostings: { select: { productId: true } },
+        optionCostings: { select: { productId: true } },
+        takeawayCostings: { select: { productId: true } },
+        extrasCostings: { select: { productId: true } },
+        optionRules: { select: { productId: true } },
+        combinationRules: { select: { productId: true } },
+      },
+    }),
+    prisma.productCostingConfiguration.findMany({
+      select: { productId: true, takeawayOptionRecipes: true, servedAlongside: true },
+    }),
+  ]);
+  const productIdsByRecipe = new Map<string, Set<string>>();
+  const linkProduct = (recipeId: unknown, productId: string) => {
+    if (typeof recipeId !== "string") return;
+    const productIds = productIdsByRecipe.get(recipeId) ?? new Set<string>();
+    productIds.add(productId);
+    productIdsByRecipe.set(recipeId, productIds);
+  };
+  for (const row of rows) {
+    for (const relation of [
+      ...row.productCostings,
+      ...row.optionCostings,
+      ...row.takeawayCostings,
+      ...row.extrasCostings,
+      ...row.optionRules,
+      ...row.combinationRules,
+    ]) linkProduct(row.id, relation.productId);
+  }
+  for (const configuration of costingConfigurations) {
+    for (const entry of jsonRecordArray(configuration.takeawayOptionRecipes)) {
+      linkProduct(entry.recipeId, configuration.productId);
+    }
+    for (const entry of jsonRecordArray(configuration.servedAlongside)) {
+      if (entry.sourceKind === "RECIPE") linkProduct(entry.recipeId, configuration.productId);
+      const previousSource = entry.previousSource;
+      if (typeof previousSource === "object" && previousSource !== null && !Array.isArray(previousSource)) {
+        const previous = previousSource as Record<string, unknown>;
+        if (previous.sourceKind === "RECIPE") linkProduct(previous.recipeId, configuration.productId);
+      }
+    }
+  }
+  return Promise.all(rows.map(async (row) => ({
+    ...await recipeDto(prisma, row),
+    linkedProductIds: [...(productIdsByRecipe.get(row.id) ?? [])],
+  })));
+}
 export async function createRecipe(prisma: PrismaClient, actor: AuthenticatedUser, input: RecipeInput, requestId: string) {
   return prisma.$transaction(async (tx) => {
     await validateRecipe(tx, input); await assertRecipeGraphAcyclic(tx, null, input.components);
