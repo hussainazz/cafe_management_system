@@ -92,6 +92,17 @@ export function InventoryNumberInput({
 
 type PickerOption = { id: string; name: string };
 
+type ProductLinkedRecipe = { linkedProductIds?: string[] };
+
+export function recipePickerName(name: string) {
+  return name.replace(/ (?:[a-f0-9]{6}|base)(?= (?:بیرون‌بر)?(?: \(بایگانی‌شده\))?$)/i, "");
+}
+
+export function recipeIsAvailableForActiveProducts(recipe: ProductLinkedRecipe, activeProductIds: ReadonlySet<string>) {
+  const linkedProductIds = recipe.linkedProductIds ?? [];
+  return linkedProductIds.length === 0 || linkedProductIds.some((productId) => activeProductIds.has(productId));
+}
+
 export function InventorySearchPicker({
   label,
   options,
