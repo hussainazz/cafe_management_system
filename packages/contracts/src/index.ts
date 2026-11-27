@@ -1165,6 +1165,7 @@ export const RecipeSchema = z.object({
   id: z.uuid(),
   name: z.string(),
   ingredientName: z.string(),
+  linkedProductIds: z.array(z.uuid()).optional(),
   outputUnit: InventoryUnitSchema,
   yieldQuantity: InventoryNonNegativeDecimalSchema,
   version: InventoryVersionSchema,
