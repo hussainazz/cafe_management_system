@@ -38,7 +38,7 @@ import {
 import { currentPersianDateInput, normalizeDigits, persianDateToGregorianDate } from "../lib/tehran-date";
 import { formatToman } from "../lib/pos-utils";
 import { inventoryErrorMessage } from "../lib/inventory-errors";
-import { InventoryNumberInput, InventorySearchPicker, inventorySearchMatches } from "./inventory-fields";
+import { InventoryNumberInput, InventorySearchPicker, inventorySearchMatches, recipeIsAvailableForActiveProducts, recipePickerName } from "./inventory-fields";
 import { InventoryStockDetail } from "./inventory-stock-detail";
 import { InventoryEmptyState, InventoryOnboarding, type InventoryManagementView } from "./inventory-onboarding";
 import { InventoryIcon, RefreshIcon } from "./icons";
@@ -241,7 +241,7 @@ export function InventoryWorkspace({ catalog, turnoverEnabled = false, role = "M
         {activeView === "pricing-experiments" && <InventoryPricingExperiments catalog={catalog} onDirtyChange={markDirty} />}
         {activeView === "stock" && !readErrors.stock && <StockPanel initialSelectedId={stockSelection} onDirtyChange={markDirty} items={stockItems} pending={pending} pendingHasMore={pendingHasMore} onNavigate={navigate} mutate={mutate} confirm={openConfirm} />}
         {activeView === "purchases" && !readErrors.purchases && <PurchasePanel refreshVersion={inventoryRefreshVersion} onNavigate={navigate} onDirtyChange={markDirty} items={stockItems} mutate={mutate} confirm={openConfirm} keyFor={idempotencyKey} clearKey={clearIdempotencyKey} />}
-        {activeView === "preparations" && !readErrors.preparations && <InventoryPreparations onOpenStock={() => navigate("stock")} items={stockItems} recipes={recipes} mutate={mutate} onDirtyChange={markDirty} />}
+        {activeView === "preparations" && !readErrors.preparations && <InventoryPreparations activeProductIds={catalog.products.map((product) => product.id)} onOpenStock={() => navigate("stock")} items={stockItems} recipes={recipes} mutate={mutate} onDirtyChange={markDirty} />}
         {activeView === "recipes" && !readErrors.recipes && <ProductOptionRecipePanel canViewCosts={role !== "CASHIER"} onOpenStock={() => navigate("stock")} {...(costingProductSelection ? { initialProductId: costingProductSelection } : {})} onDirtyChange={markDirty} catalog={catalog} items={stockItems} recipes={recipes} mutate={mutate} />}
         {activeView === "counts" && !readErrors.counts && <CountPanel refreshVersion={inventoryRefreshVersion} onOpenStock={() => navigate("stock")} onDirtyChange={markDirty} items={stockItems} pending={pending} mutate={mutate} confirm={openConfirm} keyFor={idempotencyKey} clearKey={clearIdempotencyKey} />}
         {activeView === "history" && !readErrors.history && <HistoryPanel pending={pending} items={stockItems} refreshVersion={inventoryRefreshVersion} />}
@@ -584,6 +584,8 @@ type ServedAlongsideDraft =
 
 function ProductOptionRecipePanel({ onOpenStock, onDirtyChange, catalog, items, recipes, mutate, initialProductId, canViewCosts = true }: { onOpenStock: () => void; catalog: ManagerCatalog; items: InventoryStockItem[]; recipes: InventoryRecipe[]; mutate: (action: () => Promise<ApiResult<unknown>>) => Promise<boolean>; initialProductId?: string; canViewCosts?: boolean } & DraftGuardProps) {
   const activeProducts = catalog.products.filter((product) => product.isActive && !product.archivedAt);
+  const activeMenuProductIds = new Set(activeProducts.map((item) => item.id));
+  const recipeIsAvailable = (recipe: InventoryRecipe) => recipeIsAvailableForActiveProducts(recipe, activeMenuProductIds);
   const [productSearch, setProductSearch] = useState("");
   const matchingProducts = activeProducts.filter((item) => inventorySearchMatches(item.name, productSearch));
   const [dirty, setDirty] = useInventoryDraftGuard(onDirtyChange);
@@ -853,10 +855,10 @@ function ProductOptionRecipePanel({ onOpenStock, onDirtyChange, catalog, items, 
           {[...entries, ...takeawayEntries].map((entry) => <fieldset className="inventory-option-recipe" key={`${entry.channel ?? "TABLE"}:${entry.optionId}`}>
             <legend>{entry.optionName}<small> · {entry.groupName}{entry.channel === "TAKEAWAY" ? " · بیرون‌بر" : " · داخل کافه"}</small></legend>
             {entry.components.map((component, index) => {
-              const sourceItems = component.sourceKind === "STOCK_ITEM" ? items.filter((item) => item.isActive && !item.archivedAt) : recipes.filter((recipe) => recipe.isActive && !recipe.archivedAt && recipe.id !== entry.recipeId);
+              const sourceItems = component.sourceKind === "STOCK_ITEM" ? items.filter((item) => item.isActive && !item.archivedAt) : recipes.filter((recipe) => recipe.isActive && !recipe.archivedAt && recipe.id !== entry.recipeId && recipeIsAvailable(recipe)).map((recipe) => ({ ...recipe, name: recipePickerName(recipe.name) }));
               const sourceUnit = component.sourceKind === "STOCK_ITEM" ? items.find((item) => item.id === component.sourceId)?.baseUnit : recipes.find((recipe) => recipe.id === component.sourceId)?.outputUnit;
               return <div className="inventory-entry-row" key={component.componentKey}>
-                <label><span>نوع ماده</span><select value={component.sourceKind} onChange={(event) => { const sourceKind = event.target.value as OptionIngredientDraft["sourceKind"]; const sourceId = sourceKind === "STOCK_ITEM" ? items.find((item) => item.isActive && !item.archivedAt)?.id ?? "" : recipes.find((recipe) => recipe.isActive && !recipe.archivedAt && recipe.id !== entry.recipeId)?.id ?? ""; changeIngredient(entry.optionId, index, { sourceKind, sourceId }, entry.channel); }}><option value="STOCK_ITEM">قلم موجودی</option><option value="RECIPE">دستور تهیه‌ی موجود</option></select></label>
+                <label><span>نوع ماده</span><select value={component.sourceKind} onChange={(event) => { const sourceKind = event.target.value as OptionIngredientDraft["sourceKind"]; const sourceId = sourceKind === "STOCK_ITEM" ? items.find((item) => item.isActive && !item.archivedAt)?.id ?? "" : recipes.find((recipe) => recipe.isActive && !recipe.archivedAt && recipe.id !== entry.recipeId && recipeIsAvailable(recipe))?.id ?? ""; changeIngredient(entry.optionId, index, { sourceKind, sourceId }, entry.channel); }}><option value="STOCK_ITEM">قلم موجودی</option><option value="RECIPE">دستور تهیه‌ی موجود</option></select></label>
                 <InventorySearchPicker label={component.sourceKind === "STOCK_ITEM" ? "قلم موجودی" : "دستور تهیه"} options={sourceItems.map((source) => ({ id: source.id, name: source.name }))} value={component.sourceId} onChange={(sourceId) => changeIngredient(entry.optionId, index, { sourceId }, entry.channel)} placeholder={component.sourceKind === "STOCK_ITEM" ? "جست‌وجوی قلم موجودی" : "جست‌وجوی دستور تهیه"} required={shouldValidateRecipeDraft} />
                 <label><span>مقدار{sourceUnit ? ` (${unitLabels[sourceUnit as Unit]})` : ""}</span><InventoryNumberInput required={shouldValidateRecipeDraft} value={component.quantity} placeholder={sourceUnit ? `مقدار به ${unitLabels[sourceUnit as Unit]}` : "مقدار"} onValueChange={(value) => changeIngredient(entry.optionId, index, { quantity: value }, entry.channel)} /></label>
                 {entry.components.length > 1 && <button className="text-button" type="button" onClick={() => changeEntry(entry.optionId, { components: entry.components.filter((_, i) => i !== index) }, entry.channel)}>حذف ماده</button>}
@@ -880,7 +882,7 @@ function ProductOptionRecipePanel({ onOpenStock, onDirtyChange, catalog, items, 
               : recipes.find((recipe) => recipe.id === sourceId)?.name;
             const sourceOptions = sourceKind === "STOCK_ITEM"
               ? items.filter((item) => (item.isActive && !item.archivedAt) || item.id === sourceId).map((item) => ({ id: item.id, name: item.isActive && !item.archivedAt ? item.name : `${item.name} (بایگانی‌شده)` }))
-              : recipes.filter((recipe) => (recipe.isActive && !recipe.archivedAt) || recipe.id === sourceId).map((recipe) => ({ id: recipe.id, name: recipe.isActive && !recipe.archivedAt ? recipe.name : `${recipe.name} (بایگانی‌شده)` }));
+              : recipes.filter((recipe) => recipeIsAvailable(recipe) && ((recipe.isActive && !recipe.archivedAt) || recipe.id === sourceId)).map((recipe) => ({ id: recipe.id, name: recipePickerName(recipe.isActive && !recipe.archivedAt ? recipe.name : `${recipe.name} (بایگانی‌شده)`) }));
             return <div className="inventory-entry-row" key={entry.key}>
               <label><input type="checkbox" checked={estimated} onChange={(event) => {
                 if (event.target.checked && entry.mode === "RECIPE") {
@@ -897,7 +899,7 @@ function ProductOptionRecipePanel({ onOpenStock, onDirtyChange, catalog, items, 
                   const nextKind = event.target.value as ServedAlongsideSourceDraft["sourceKind"];
                   const nextId = nextKind === "STOCK_ITEM"
                     ? items.find((item) => item.isActive && !item.archivedAt)?.id ?? ""
-                    : recipes.find((recipe) => recipe.isActive && !recipe.archivedAt)?.id ?? "";
+                    : recipes.find((recipe) => recipe.isActive && !recipe.archivedAt && recipeIsAvailable(recipe))?.id ?? "";
                   changeServedAlongside(index, { sourceKind: nextKind, sourceId: nextId });
                 }}><option value="STOCK_ITEM">قلم موجودی</option><option value="RECIPE">دستور تهیه‌ی موجود</option></select></label>
                 <InventorySearchPicker label={entry.sourceKind === "STOCK_ITEM" ? "قلم افزودنی" : "دستور افزودنی"} options={sourceOptions} value={entry.sourceId} onChange={(nextId) => changeServedAlongside(index, { sourceId: nextId })} placeholder={entry.sourceKind === "STOCK_ITEM" ? "جست‌وجوی قلم موجودی" : "جست‌وجوی دستور تهیه"} required />
