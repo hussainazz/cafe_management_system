@@ -1423,6 +1423,7 @@ export const PostInventoryCountRequestSchema = z.object({
 
 export const InventoryCountSchema = z.object({
   id: z.uuid(),
+  isLegacy: z.boolean().optional(),
   kind: z.enum(["OPENING", "PHYSICAL"]),
   status: z.enum(["DRAFT", "POSTED"]),
   version: InventoryVersionSchema,
@@ -1474,6 +1475,7 @@ export type InventoryMovementQuery = z.infer<typeof InventoryMovementQuerySchema
 
 export const InventoryMovementSchema = z.object({
   id: z.uuid(),
+  isLegacy: z.boolean().optional(),
   stockItemId: z.uuid(),
   orderNumber: z.string().nullable(),
   kind: z.enum(["OPENING_COUNT", "PURCHASE_RECEIPT", "ORDER_CONSUMPTION", "ORDER_RESTORATION", "PHYSICAL_COUNT_ADJUSTMENT", "PURCHASE_RETURN"]),
@@ -1531,7 +1533,7 @@ export const InventoryCountCandidateSchema = z.object({
   alreadyAbsorbed: z.boolean(),
 });
 export const InventoryCountCandidatesResponseSchema = z.object({
-  data: z.object({ candidates: z.array(InventoryCountCandidateSchema) }), meta: z.object({ requestId: z.string() }),
+  data: z.object({ candidates: z.array(InventoryCountCandidateSchema), preEpochOpenOrderCount: z.number().int().nonnegative().optional() }), meta: z.object({ requestId: z.string() }),
 });
 
 export const PendingConsumptionsResponseSchema = z.object({
@@ -1732,6 +1734,7 @@ export const SalesAnalyticsResponseSchema = z.object({
       operatingSchedule: z.object({ opensAtHour: z.literal(8), closesAtHour: z.literal(0), hoursPerDay: z.literal(16) }),
       operationalTimeLabel: z.literal("ORDER_CREATED_OR_ITEM_FIRST_ENTERED"),
       financialTimeLabel: z.literal("RECOGNIZED_CONSUMPTION"),
+      financialInventoryBasis: z.enum(["CURRENT_EXCLUDING_LEGACY", "LEGACY", "CURRENT", "NO_SALES"]).optional(),
       historicalItemEntryFallbackCount: z.number().int().nonnegative(),
       itemEntryDefinition: z.string(),
       categoryDefinition: z.literal("CURRENT_CATALOG"),
@@ -2023,6 +2026,7 @@ export const GrossProfitReportResponseSchema = z.object({
       legacyConsumptionCount: z.number().int().nonnegative(),
       legacyPendingConsumptionCount: z.number().int().nonnegative(),
       legacyOrderItemCount: z.number().int().nonnegative(),
+      mixedLegacyAndCurrentCosts: z.boolean().optional(),
       preTrackingComponentCount: z.number().int().nonnegative(),
       trackedComponentCount: z.number().int().nonnegative(),
       outstandingComponentCount: z.number().int().nonnegative(),
