@@ -37,7 +37,10 @@ adds independent physical tracking boundaries for stock items.
   cannot be deducted when payment arrives. Unselected items remain eligible
   after payment. The workflow covers whole order-item quantities; staff must
   coordinate counts around partial preparation because the POS does not
-  record prepared-unit quantities.
+  record prepared-unit quantities. Orders opened before the current tracking
+  epoch are excluded from count review because they never deduct stock in that
+  epoch. If they are prepared after a count, staff must recount and post the
+  affected ingredients afterward.
 - Short components retain their outstanding quantity. Later receipts retry
   only the eligible remainder when the purchase's physical `receivedAt` is
   later than the component's effective consumption time. Older or same-time
