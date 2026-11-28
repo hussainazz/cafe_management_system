@@ -73,6 +73,13 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe("Manager sales analytics panel", () => {
+  it("explains which sales are excluded from mixed-period financial analytics", async () => {
+    vi.mocked(api.readSalesAnalyticsReport).mockResolvedValue(ok({ ...report, data: { ...report.data, timeSemantics: { ...report.data.timeSemantics, financialInventoryBasis: "CURRENT_EXCLUDING_LEGACY" } } }) as never);
+    render(<InventorySalesAnalytics catalog={catalog} />);
+    expect(await screen.findByText(/تحلیل مالی فقط فروش دوره‌ی جدید موجودی را نشان می‌دهد/)).toBeTruthy();
+    expect(screen.getByText(/تحلیل تقاضا همچنان همه‌ی فروش‌های واجد شرایط بازه را نشان می‌دهد/)).toBeTruthy();
+  });
+
   it("renders the financial disclosure, accessible heatmap, and responsive chart containers", async () => {
     const { container } = render(<InventorySalesAnalytics catalog={catalog} />);
     await screen.findByText("فروش، مشارکت و ساعت‌های اوج");
