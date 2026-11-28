@@ -222,7 +222,7 @@ Pilot acceptance scenarios:
 | Ordering   | Orders, order items, first-entry timestamps, price/preparation snapshots, notes, channel, lifecycle state, payment status, and idempotency.           |
 | Tables     | Physical-table order and labels, seating limits, waiter-call eligibility, current occupancy state, QR-scan occupancy reminders, active table estimates, assignment/clearing of active orders, table QR credentials, and waiter-call lifecycle. |
 | Payments   | Settlements, tender entries, item-quantity allocations, settlement reversal policy, Tehran-business-day sequential order display numbering, and balance calculation. |
-| Inventory  | Stock items, explicit purchase-pack conversions, received purchases, moving-average valuations, recipes, product costing, append-only movements, physical counts, and pending order consumption; see [`inventory-costing.md`](inventory-costing.md). |
+| Inventory  | Stock items with independent, count-based tracking boundaries, explicit purchase-pack conversions, received purchases, moving-average valuations, recipes, product costing, append-only movements, physical counts, and ingredient-level pending order consumption; see [`inventory-costing.md`](inventory-costing.md). |
 | Reporting  | Staff, Manager, and Developer payment history; Manager-and-Developer bounded daily accounting; and Developer-only gross-profit, sales-channel, and peak/contribution reports; see [`inventory-costing.md`](inventory-costing.md). |
 | Operations | Café settings, audit logs, system health, and operational metadata.                                                           |
 
