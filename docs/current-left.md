@@ -176,10 +176,13 @@ production migration, release, or physical stock activation.
 - [x] Pass the full isolated API suite, all 303 POS tests, all 46 contracts
   tests, and API/POS/contracts typechecks. Rebuild contracts before runtime
   builds; `git diff --check` passes.
-- Left: commit and push the unpublished source and follow-up fixes, build and
-  hash the coordinated API/contracts/POS artifact, validate fresh database and
-  runtime rollback backups, upload and verify staging, then activate and probe
-  the release. Preserve the inventory-boundary archives and production uploads;
+- [x] Commit the release-related source, migration, tests, and documentation
+  separately per file. Source commit:
+  `6ad7dbc11082a007008ac5861c68f02fa2bed59f`.
+- Left: push `main` and verify the remote head, build and hash the coordinated
+  API/contracts/POS artifact, validate fresh database and runtime rollback
+  backups, upload and verify staging, then activate and probe the release.
+  Preserve the inventory-boundary archives and production uploads;
   café-device acceptance remains a separate follow-up.
 
 ## Local POS follow-up — recipe picker cleanup (26 November 2026)
