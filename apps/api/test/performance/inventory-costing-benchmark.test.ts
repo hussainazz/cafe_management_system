@@ -11,6 +11,7 @@ const app = buildApp();
 beforeEach(async () => { await app.prisma.cafeSettings.create({ data: { inventoryActivatedAt: new Date("2020-01-01T00:00:00.000Z") } }); });
 const password = "InventoryBenchmarkPassword2026";
 const sampleCount = 8;
+type BenchmarkResponse = { statusCode: number; body: string; json: () => unknown };
 
 function percentile(values: number[], p: number) {
   const sorted = [...values].sort((a, b) => a - b);
@@ -21,10 +22,11 @@ function cookies(response: { cookies: Array<{ name: string; value: string }> }) 
   return Object.fromEntries(response.cookies.map(({ name, value }) => [name, value]));
 }
 
-async function measure(name: string, prepare: () => Promise<() => Promise<{ statusCode: number }>>) {
+async function measure(name: string, prepare: () => Promise<() => Promise<BenchmarkResponse>>, validate: (response: BenchmarkResponse) => void = () => {}) {
   const warmup = await prepare();
   const warmupResponse = await warmup();
   if (warmupResponse.statusCode < 200 || warmupResponse.statusCode >= 300) throw new Error(`${name} warmup returned ${warmupResponse.statusCode}`);
+  validate(warmupResponse);
 
   const durations: number[] = [];
   for (let index = 0; index < sampleCount; index++) {
@@ -33,6 +35,7 @@ async function measure(name: string, prepare: () => Promise<() => Promise<{ stat
     const response = await request();
     durations.push(performance.now() - start);
     if (response.statusCode < 200 || response.statusCode >= 300) throw new Error(`${name} sample ${index + 1} returned ${response.statusCode}`);
+    validate(response);
   }
 
   return {
@@ -117,9 +120,30 @@ describe("Inventory response-time measurement", () => {
     const reportDate = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tehran", calendar: "gregory", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
     results.push(await measure("bounded gross-profit report (one day)", async () => () => app.inject({ method: "GET", url: `/api/v1/admin/reports/gross-profit?fromDate=${reportDate}&toDate=${reportDate}`, cookies: developerCookies })));
 
+    const pendingListFixtureSize = 100;
+    await createPostedZeroCount();
+    for (let index = 0; index < pendingListFixtureSize; index++) {
+      const created = await app.inject({ method: "POST", url: "/api/v1/orders", cookies: staffCookies, headers: { "idempotency-key": `inventory-benchmark-pending-list-order-${randomUUID()}` }, payload: { channel: "TAKEAWAY", items: [{ productId: product.id, quantity: 1, options: [] }] } });
+      if (created.statusCode !== 201) throw new Error(`Pending-list order fixture returned ${created.statusCode}: ${created.body}`);
+      const order = created.json().data;
+      const settled = await app.inject({ method: "POST", url: `/api/v1/orders/${order.id}/record-settlement`, cookies: staffCookies, headers: { "idempotency-key": `inventory-benchmark-pending-list-settlement-${randomUUID()}` }, payload: { expectedVersion: order.version, allocationMode: "AMOUNT", amount: 10_000, payments: [{ method: "CASH", amount: 10_000 }] } });
+      if (settled.statusCode !== 201) throw new Error(`Pending-list settlement fixture returned ${settled.statusCode}: ${settled.body}`);
+    }
+    results.push(await measure("pending-consumption list (100 outstanding components)", async () => () => app.inject({ method: "GET", url: "/api/v1/admin/inventory/pending-consumption?limit=100", cookies: managerCookies }), (response) => {
+      if (response.statusCode !== 200) throw new Error(`Pending-consumption list returned ${response.statusCode}: ${response.body}`);
+      const body = response.json() as { data: { consumptions: Array<{ components: Array<{ outstandingQuantity: string }> }> } };
+      const consumptions = body.data.consumptions;
+      const outstanding = consumptions.flatMap((consumption) => consumption.components).filter((component) => Number(component.outstandingQuantity) > 0).length;
+      if (consumptions.length !== pendingListFixtureSize || outstanding !== pendingListFixtureSize) throw new Error(`Expected ${pendingListFixtureSize} outstanding components, received ${outstanding} across ${consumptions.length} consumptions.`);
+    }));
+    results.push(await measure("one-unit receipt retry (100 shortage candidates)", async () => {
+      const purchaseId = await createPurchase();
+      return () => app.inject({ method: "POST", url: `/api/v1/admin/inventory/purchases/${purchaseId}/post`, cookies: managerCookies, headers: { "idempotency-key": `inventory-benchmark-small-supply-${randomUUID()}` }, payload: { expectedVersion: 1 } });
+    }));
+
     process.stdout.write("INVENTORY_BENCHMARK_RESULTS=" + JSON.stringify({
       method: `Fastify inject; one warmup then ${sampleCount} timed successful requests per operation; includes route handling, serialization, and local test PostgreSQL work; excludes TCP/TLS/browser/network time.`,
-      fixture: { stockItems: 1, recipeComponents: 1, product: 1, paidOrdersForRetry: 1, linesPerCount: 1 },
+      fixture: { stockItems: 1, recipeComponents: 1, product: 1, paidOrdersForRetry: 1, pendingListConsumptions: pendingListFixtureSize, initialSmallSupplyRetryCandidates: pendingListFixtureSize, smallSupplyReceiptQuantity: "1", linesPerCount: 1 },
       results,
     }) + "\n");
   }, 120_000);
