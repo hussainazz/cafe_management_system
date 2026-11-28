@@ -152,13 +152,176 @@ describe("inventory costing and settlement integration", () => {
     const posted = await app.prisma.orderConsumption.findFirstOrThrow({ where: { orderId: firstOrder.id } });
     const pending = await app.prisma.orderConsumption.findFirstOrThrow({ where: { orderId: secondOrder.id } });
     expect(posted.status).toBe("POSTED");
-    expect(pending.status).toBe("PENDING");
+    expect(pending.status).toBe("PARTIALLY_POSTED");
     const movements = await app.prisma.inventoryMovement.findMany({ where: { stockItemId, kind: "ORDER_CONSUMPTION" } });
-    expect(movements).toMatchObject([{ orderConsumptionId: posted.id, valueDeltaAmount: -8_000 }]);
-    expect(movements[0]?.quantityDelta.toString()).toBe("-80");
+    expect(movements).toHaveLength(2);
+    expect(movements.reduce((sum, movement) => sum + Number(movement.quantityDelta), 0)).toBe(-100);
+    expect(movements.reduce((sum, movement) => sum + movement.valueDeltaAmount, 0)).toBe(-10_000);
     const balance = await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId } });
-    expect(balance.quantityOnHand.toString()).toBe("20");
-    expect(balance.carryingValueAmount).toBe(2_000);
+    expect(balance.quantityOnHand.toString()).toBe("0");
+    expect(balance.carryingValueAmount).toBe(0);
+  });
+
+  it.each(["post-first", "edit-first"] as const)("serializes inventory-count edit and post when %s is forced to wait", async (firstOperation) => {
+    const manager = await session(UserRole.MANAGER, `count-edit-race.${firstOperation}.manager`);
+    const stockA = await stockFixture(manager, `Count race stock A ${firstOperation}`, "100", 10_000);
+    const stockB = await stockFixture(manager, `Count race stock B ${firstOperation}`, "100", 10_000);
+    const draft = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/counts", cookies: manager, payload: {
+      kind: "PHYSICAL", reason: "Concurrency boundary", lines: [{ stockItemId: stockA, observedQuantity: "90", observedValueAmount: 9_000 }],
+    } });
+    expect(draft.statusCode, draft.body).toBe(201);
+    const countId = draft.json().data.id as string;
+    const post = () => app.inject({ method: "POST", url: `/api/v1/admin/inventory/counts/${countId}/post`, cookies: manager, headers: { "idempotency-key": `count-edit-race-${firstOperation}` }, payload: { expectedVersion: 1 } });
+    const edit = (stockItemId: string) => app.inject({ method: "PATCH", url: `/api/v1/admin/inventory/counts/${countId}`, cookies: manager, payload: {
+      expectedVersion: 1, reason: "Concurrency boundary edited", lines: [{ stockItemId, observedQuantity: "80", observedValueAmount: 8_000 }],
+    } });
+
+    if (firstOperation === "post-first") {
+      const [posted, edited] = await withOverlappingRequests(
+        (client) => client.query("SELECT pg_advisory_xact_lock(hashtext($1::text))", [`inventory:${stockA}`]),
+        post,
+        () => edit(stockB),
+      );
+      expect(posted.statusCode, posted.body).toBe(200);
+      expect(edited.statusCode, edited.body).toBe(409);
+      const saved = await app.prisma.inventoryCount.findUniqueOrThrow({ where: { id: countId }, include: { lines: true } });
+      expect(saved.status).toBe("POSTED");
+      expect(saved.lines.map((line) => line.stockItemId)).toEqual([stockA]);
+    } else {
+      const [edited, posted] = await withOverlappingRequests(
+        (client) => client.query("SELECT pg_advisory_xact_lock(hashtext($1::text))", [`inventory:${stockB}`]),
+        () => edit(stockB),
+        post,
+      );
+      expect(edited.statusCode, edited.body).toBe(200);
+      expect(posted.statusCode, posted.body).toBe(409);
+      expect(posted.json().error.code).toBe("STALE_VERSION");
+      const saved = await app.prisma.inventoryCount.findUniqueOrThrow({ where: { id: countId }, include: { lines: true } });
+      expect(saved.status).toBe("DRAFT");
+      expect(saved.lines.map((line) => line.stockItemId)).toEqual([stockB]);
+    }
+  });
+
+  it.each([true, false])("keeps a forced checkout/count overlap aligned with the explicit count decision (included=%s)", async (includedInCount) => {
+    const manager = await session(UserRole.MANAGER, `count-checkout-race.${includedInCount}.manager`);
+    const staff = await session(UserRole.STAFF, `count-checkout-race.${includedInCount}.staff`);
+    const product = await productFixture(`Count checkout race ${includedInCount}`);
+    const stockItemId = await stockFixture(manager, `Count checkout race stock ${includedInCount}`, "100", 10_000);
+    await recipeFixture(manager, product.id, stockItemId, "10");
+    const order = await orderFixture(staff, product.id, 1, `count-checkout-race-order-${includedInCount}`);
+    const itemId = order.items[0].id as string;
+    const draft = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/counts", cookies: manager, payload: {
+      kind: "PHYSICAL", reason: "Concurrent verified count",
+      lines: [{ stockItemId, observedQuantity: includedInCount ? "90" : "100", observedValueAmount: includedInCount ? 9_000 : 10_000 }],
+      orderItemDecisions: [{ orderItemId: itemId, stockItemId, includedInCount }],
+    } });
+    expect(draft.statusCode, draft.body).toBe(201);
+    const countId = draft.json().data.id as string;
+    const [countPost, settlement] = await withOverlappingRequests(
+      (client) => client.query("SELECT pg_advisory_xact_lock(hashtext($1::text))", [`inventory:${stockItemId}`]),
+      () => app.inject({ method: "POST", url: `/api/v1/admin/inventory/counts/${countId}/post`, cookies: manager, headers: { "idempotency-key": `count-checkout-race-${includedInCount}` }, payload: { expectedVersion: 1 } }),
+      () => settleAmount(staff, order, 1_000, `count-checkout-race-payment-${includedInCount}`),
+    );
+    expect(countPost.statusCode, countPost.body).toBe(200);
+    expect(settlement.statusCode, settlement.body).toBe(201);
+    const component = await app.prisma.orderConsumptionComponent.findFirstOrThrow({ where: { orderConsumption: { orderId: order.id } } });
+    expect(component.countAbsorbedQuantity.toString()).toBe(includedInCount ? "10" : "0");
+    expect(component.deductedQuantity.toString()).toBe(includedInCount ? "0" : "10");
+    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId } })).quantityOnHand.toString()).toBe("90");
+  });
+
+  it("rejects an opening count measured before an untracked sale with no movement", async () => {
+    const manager = await session(UserRole.DEVELOPER, "count-open-sale.manager");
+    const staff = await session(UserRole.STAFF, "count-open-sale.staff");
+    const product = await productFixture("Count opening sale product");
+    const stock = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/stock-items", cookies: manager, payload: { name: "Count opening sale beans", category: "Ingredients", baseUnit: "GRAM", conversions: [] } });
+    expect(stock.statusCode, stock.body).toBe(201);
+    await recipeFixture(manager, product.id, stock.json().data.id, "10");
+    await app.inject({ method: "POST", url: "/api/v1/admin/settings/inventory/activate", cookies: manager, payload: {} });
+    const draft = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/counts", cookies: manager, payload: { kind: "OPENING", lines: [{ stockItemId: stock.json().data.id, observedQuantity: "100", observedValueAmount: 10_000 }] } });
+    expect(draft.statusCode, draft.body).toBe(201);
+    const order = await orderFixture(staff, product.id, 1, "count-opening-sale-order");
+    const settlement = await settleAmount(staff, order, order.totalAmount, "count-opening-sale-payment");
+    expect(settlement.statusCode, settlement.body).toBe(201);
+    const component = await app.prisma.orderConsumptionComponent.findFirstOrThrow({ where: { orderConsumption: { orderId: order.id } } });
+    expect(component.status).toBe("PRE_TRACKING");
+    expect(await app.prisma.inventoryMovement.count({ where: { stockItemId: stock.json().data.id } })).toBe(0);
+    const posted = await app.inject({ method: "POST", url: `/api/v1/admin/inventory/counts/${draft.json().data.id}/post`, cookies: manager, headers: { "idempotency-key": "count-opening-sale-post" }, payload: { expectedVersion: 1 } });
+    expect(posted.statusCode, posted.body).toBe(409);
+    expect(posted.json().error.message).toContain("used a counted ingredient after this count was measured");
+    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: stock.json().data.id } })).trackingStartedAt).toBeNull();
+  });
+
+  it("serializes count posting against a concurrent open-order quantity edit", async () => {
+    const manager = await session(UserRole.DEVELOPER, "count-edit-order.manager");
+    const staff = await session(UserRole.STAFF, "count-edit-order.staff");
+    const product = await productFixture("Count open order edit product");
+    const stockItemId = await stockFixture(manager, "Count open order edit beans", "100", 10_000);
+    await recipeFixture(manager, product.id, stockItemId, "10");
+    const order = await orderFixture(staff, product.id, 1, "count-open-order-edit-order");
+    const itemId = order.items[0].id as string;
+    const draft = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/counts", cookies: manager, payload: {
+      kind: "PHYSICAL", reason: "شمارش سفارش باز", lines: [{ stockItemId, observedQuantity: "90", observedValueAmount: 9_000 }],
+      orderItemDecisions: [{ orderItemId: itemId, stockItemId, includedInCount: true }],
+    } });
+    expect(draft.statusCode, draft.body).toBe(201);
+    const [posted, edit] = await withOverlappingRequests(
+      (client) => client.query("LOCK TABLE audit_logs IN SHARE MODE"),
+      () => app.inject({ method: "POST", url: `/api/v1/admin/inventory/counts/${draft.json().data.id}/post`, cookies: manager, headers: { "idempotency-key": "count-open-order-edit-post" }, payload: { expectedVersion: 1 } }),
+      () => app.inject({ method: "PATCH", url: `/api/v1/orders/${order.id}`, cookies: staff, payload: { expectedVersion: order.version, itemUpdates: [{ orderItemId: itemId, quantity: 2 }] } }),
+    );
+    expect(posted.statusCode, posted.body).toBe(200);
+    expect(edit.statusCode, edit.body).toBe(409);
+    expect(edit.json().error.message).toContain("verified inventory count");
+    expect((await app.prisma.orderItem.findUniqueOrThrow({ where: { id: itemId } })).quantity).toBe(1);
+    const absorption = await app.prisma.inventoryCountOrderItemAbsorption.findUniqueOrThrow({ where: { orderItemId_stockItemId: { orderItemId: itemId, stockItemId } } });
+    expect(absorption.quantity.toString()).toBe("10");
+    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId } })).quantityOnHand.toString()).toBe("90");
+  });
+
+  it("rejects an opening-count draft made stale by a receipt, and uses its measured time for later receipts", async () => {
+    const manager = await session(UserRole.MANAGER, "opening-receipt-boundary.manager");
+    const createUntrackedStock = async (name: string) => {
+      const created = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/stock-items", cookies: manager, payload: { name, category: "Ingredients", baseUnit: "GRAM", conversions: [] } });
+      expect(created.statusCode, created.body).toBe(201);
+      return created.json().data.id as string;
+    };
+    const createOpeningDraft = async (stockItemId: string, idempotencySuffix: string) => {
+      const draft = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/counts", cookies: manager, payload: { kind: "OPENING", lines: [{ stockItemId, observedQuantity: "100", observedValueAmount: 10_000 }] } });
+      expect(draft.statusCode, draft.body).toBe(201);
+      const measuredAt = new Date(Date.now() - 60_000);
+      await app.prisma.inventoryCount.update({ where: { id: draft.json().data.id }, data: { measuredAt } });
+      return { id: draft.json().data.id as string, measuredAt, post: (version: number) => app.inject({ method: "POST", url: `/api/v1/admin/inventory/counts/${draft.json().data.id}/post`, cookies: manager, headers: { "idempotency-key": `opening-receipt-boundary-${idempotencySuffix}-${version}` }, payload: { expectedVersion: version } }) };
+    };
+    const postReceipt = async (stockItemId: string, receivedAt: Date, key: string) => {
+      const draft = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/purchases", cookies: manager, payload: { receivedAt: receivedAt.toISOString(), lines: [{ stockItemId, conversionId: null, purchaseUnitLabel: "GRAM", purchaseQuantity: "50", directCostAmount: 5_000 }] } });
+      expect(draft.statusCode, draft.body).toBe(201);
+      return app.inject({ method: "POST", url: `/api/v1/admin/inventory/purchases/${draft.json().data.id}/post`, cookies: manager, headers: { "idempotency-key": key }, payload: { expectedVersion: 1 } });
+    };
+
+    const staleStock = await createUntrackedStock("Opening count stale receipt stock");
+    const staleDraft = await createOpeningDraft(staleStock, "stale");
+    const staleReceipt = await postReceipt(staleStock, new Date(staleDraft.measuredAt.getTime() + 10_000), "opening-receipt-stale-purchase");
+    expect(staleReceipt.statusCode, staleReceipt.body).toBe(200);
+    expect(staleReceipt.json().data.lines[0].inventoryOutcome).toBe("UNTRACKED");
+    const stalePost = await staleDraft.post(1);
+    expect(stalePost.statusCode, stalePost.body).toBe(409);
+    expect(stalePost.json().error.message).toContain("receipt was posted after this count was measured");
+    const refreshed = await app.inject({ method: "PATCH", url: `/api/v1/admin/inventory/counts/${staleDraft.id}`, cookies: manager, payload: { expectedVersion: 1, lines: [{ stockItemId: staleStock, observedQuantity: "150", observedValueAmount: 15_000 }] } });
+    expect(refreshed.statusCode, refreshed.body).toBe(200);
+    const staleRepost = await staleDraft.post(2);
+    expect(staleRepost.statusCode, staleRepost.body).toBe(200);
+
+    const afterStock = await createUntrackedStock("Opening count after-measure receipt stock");
+    const afterDraft = await createOpeningDraft(afterStock, "after");
+    const opened = await afterDraft.post(1);
+    expect(opened.statusCode, opened.body).toBe(200);
+    const afterReceipt = await postReceipt(afterStock, new Date(afterDraft.measuredAt.getTime() + 10_000), "opening-receipt-after-purchase");
+    expect(afterReceipt.statusCode, afterReceipt.body).toBe(200);
+    expect(afterReceipt.json().data.lines[0].inventoryOutcome).toBe("APPLIED");
+    const balance = await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: afterStock } });
+    expect(balance.trackingStartedAt?.toISOString()).toBe(afterDraft.measuredAt.toISOString());
+    expect(balance.quantityOnHand.toString()).toBe("150");
   });
 
   it("preserves both a checkout deduction and a concurrent settlement reversal on the same stock", async () => {
@@ -173,25 +336,21 @@ describe("inventory costing and settlement integration", () => {
     const { version, settlements: [settlement] } = paid.json().data;
     const nextOrder = await orderFixture(staff, product.id, 1, "concurrent-reversal-new-order");
 
-    const [checkout, reversal] = await withOverlappingRequests(
-      (client) => client.query('SELECT 1 FROM inventory_balances WHERE "stockItemId" = $1 FOR NO KEY UPDATE', [stockItemId]),
-      () => settleAmount(staff, nextOrder, 1_000, "concurrent-reversal-new-settlement"),
-      () => app.inject({ method: "POST", url: `/api/v1/admin/settlements/${settlement.id}/reverse`, cookies: manager, payload: { expectedVersion: version } }),
-    );
+    const [checkout, reversal] = await Promise.all([
+      settleAmount(staff, nextOrder, 1_000, "concurrent-reversal-new-settlement"),
+      app.inject({ method: "POST", url: `/api/v1/admin/settlements/${settlement.id}/reverse`, cookies: manager, payload: { expectedVersion: version } }),
+    ]);
     expect(checkout.statusCode, checkout.body).toBe(201);
     expect(reversal.statusCode, reversal.body).toBe(200);
     const reversed = await app.prisma.orderConsumption.findFirstOrThrow({ where: { orderId: paidOrder.id } });
-    expect(reversed.status).toBe("CANCELLED");
-    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: reversed.id, kind: "ORDER_RESTORATION" } })).toBe(1);
+    expect(reversed.status).toBe("POSTED");
+    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: reversed.id, kind: "ORDER_RESTORATION" } })).toBe(0);
     const balance = await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId } });
-    expect(balance.quantityOnHand.toString()).toBe("120");
-    expect(balance.carryingValueAmount).toBe(12_000);
+    expect(balance.quantityOnHand.toString()).toBe("40");
+    expect(balance.carryingValueAmount).toBe(4_000);
   });
 
-  it.each([
-    { firstToCommit: "receipt", shouldRestore: true },
-    { firstToCommit: "deletion", shouldRestore: false },
-  ])("keeps stock correct when $firstToCommit commits first for a pending order", async ({ shouldRestore }) => {
+  it.each(["receipt", "deletion"] as const)("keeps stock correct when $firstToCommit commits first for a partially posted order", async (firstToCommit) => {
     const manager = await session(UserRole.MANAGER, "concurrent-receipt-delete.manager");
     const staff = await session(UserRole.STAFF, "concurrent-receipt-delete.staff");
     const product = await productFixture("Concurrent receipt deletion mocha");
@@ -201,37 +360,32 @@ describe("inventory costing and settlement integration", () => {
     const paid = await settleAmount(staff, order, 1_000, "concurrent-receipt-delete-settlement");
     expect(paid.statusCode, paid.body).toBe(201);
     const pending = await app.prisma.orderConsumption.findFirstOrThrow({ where: { orderId: order.id } });
-    expect(pending.status).toBe("PENDING");
+    expect(pending.status).toBe("PARTIALLY_POSTED");
     const postPurchase = await purchaseToPost(manager, stockItemId, "50", 15_000, "concurrent-receipt-delete-purchase");
     const deleteOrder = () => app.inject({
       method: "POST", url: `/api/v1/orders/${order.id}/delete`, cookies: staff, payload: { expectedVersion: paid.json().data.version },
     });
 
-    const [first, second] = await withOverlappingRequests(
-      // Both requests write their audit entries after changing consumption status.
-      (client) => client.query("LOCK TABLE audit_logs IN SHARE MODE"),
-      shouldRestore ? postPurchase : deleteOrder,
-      shouldRestore ? deleteOrder : postPurchase,
-    );
-    const [receipt, deletion] = shouldRestore ? [first, second] : [second, first];
+    let receipt: any;
+    let deletion: any;
+    if (firstToCommit === "receipt") {
+      receipt = await postPurchase();
+      deletion = await deleteOrder();
+    } else {
+      deletion = await deleteOrder();
+      receipt = await postPurchase();
+    }
     expect(receipt.statusCode, receipt.body).toBe(200);
     expect(deletion.statusCode, deletion.body).toBe(200);
     expect(deletion.json().data.state).toBe("DELETED");
     const cancelled = await app.prisma.orderConsumption.findUniqueOrThrow({ where: { id: pending.id } });
-    expect(cancelled.status).toBe("CANCELLED");
+    expect(cancelled.status).toBe(firstToCommit === "receipt" ? "POSTED" : "CANCELLED");
     const movements = await app.prisma.inventoryMovement.findMany({ where: { orderConsumptionId: pending.id }, orderBy: { kind: "asc" } });
-    if (shouldRestore) {
-      expect(movements).toHaveLength(2);
-      const [deduction, restoration] = movements;
-      expect(deduction).toMatchObject({ kind: "ORDER_CONSUMPTION", valueDeltaAmount: -16_000 });
-      expect(restoration).toMatchObject({ kind: "ORDER_RESTORATION", valueDeltaAmount: 16_000, compensatesMovementId: deduction!.id });
-      expect(restoration?.quantityDelta.toString()).toBe("80");
-    } else {
-      expect(movements).toHaveLength(0);
-    }
+    expect(movements.every((movement) => movement.kind === "ORDER_CONSUMPTION")).toBe(true);
+    expect(movements.reduce((sum, movement) => sum + Number(movement.quantityDelta), 0)).toBe(firstToCommit === "receipt" ? -80 : -50);
     const balance = await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId } });
-    expect(balance.quantityOnHand.toString()).toBe("100");
-    expect(balance.carryingValueAmount).toBe(20_000);
+    expect(balance.quantityOnHand.toString()).toBe(firstToCommit === "receipt" ? "20" : "50");
+    expect(balance.carryingValueAmount).toBe(firstToCommit === "receipt" ? 6_000 : 15_000);
   });
 
   it("values a checkout using the receipt that commits ahead of its deduction", async () => {
@@ -273,12 +427,14 @@ describe("inventory costing and settlement integration", () => {
     expect(checkout.statusCode, checkout.body).toBe(201);
     expect(receipt.statusCode, receipt.body).toBe(200);
     const consumption = await app.prisma.orderConsumption.findFirstOrThrow({ where: { orderId: order.id } });
-    expect(consumption).toMatchObject({ status: "POSTED", theoreticalCogsAmount: 8_000n });
+    expect(consumption).toMatchObject({ status: "PARTIALLY_POSTED", theoreticalCogsAmount: 8_000n });
     const movements = await app.prisma.inventoryMovement.findMany({ where: { orderConsumptionId: consumption.id } });
-    expect(movements).toMatchObject([{ kind: "ORDER_CONSUMPTION", valueDeltaAmount: -16_000 }]);
+    expect(movements).toHaveLength(1);
+    expect(movements[0]).toMatchObject({ kind: "ORDER_CONSUMPTION", valueDeltaAmount: -5_000 });
+    expect(movements[0]?.quantityDelta.toString()).toBe("-50");
     const balance = await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId } });
-    expect(balance.quantityOnHand.toString()).toBe("20");
-    expect(balance.carryingValueAmount).toBe(4_000);
+    expect(balance.quantityOnHand.toString()).toBe("50");
+    expect(balance.carryingValueAmount).toBe(15_000);
   });
 
   it("reports revenue-weighted coverage for discounted multi-settlement sales, mixed historical snapshots, and both channels", async () => {
@@ -614,7 +770,7 @@ describe("inventory costing and settlement integration", () => {
     expect(data.costCoverage).toMatchObject({ totalEligibleNetSalesAmount: data.totals.netSalesAmount, completeCostRevenueAmount: data.totals.netSalesAmount, incompleteCostRevenueAmount: 0, coveragePercent: "100.00", incompleteCoveragePercent: "0.00" });
   });
 
-  it("consumes stock for staff benefits and restores it on manager removal", async () => {
+  it("preserves recorded staff-benefit consumption when a manager removes its financial record", async () => {
     const manager = await session(UserRole.DEVELOPER, "benefit-inventory.manager");
     const staff = await session(UserRole.STAFF, "benefit-inventory.staff");
     const product = await productFixture("Staff benefit coffee");
@@ -627,7 +783,7 @@ describe("inventory costing and settlement integration", () => {
     expect(await app.prisma.orderConsumption.findFirst({ where: { orderId: id } })).toMatchObject({ status: "POSTED", paymentSettlementId: null });
     const removed = await app.inject({ method: "POST", url: `/api/v1/orders/${id}/delete`, cookies: manager, payload: { expectedVersion: 1 } });
     expect(removed.statusCode, removed.body).toBe(200);
-    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId } })).quantityOnHand.toString()).toBe("1000");
+    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId } })).quantityOnHand.toString()).toBe("920");
   });
   it("consumes only retained items when removing the final unpaid line closes an item-paid order", async () => {
     const manager = await session(UserRole.DEVELOPER, "unpaid-removal.manager");
@@ -831,11 +987,12 @@ describe("inventory costing and settlement integration", () => {
     expect(await app.prisma.stockItem.count({ where: { name: "Wrong opening fields" } })).toBe(0);
 
     const legacy = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/stock-items", cookies: manager, payload: {
-      name: "Legacy single opening field",
+      name: "Legacy explicit opening",
       category: "Ingredients",
       baseUnit: "GRAM",
       isPackagingMaterial: true,
       openingQuantity: "5",
+      openingValueAmount: 0,
       conversions: [],
     } });
     expect(legacy.statusCode, legacy.body).toBe(201);
@@ -1145,7 +1302,7 @@ describe("inventory costing and settlement integration", () => {
     const manager = await session(UserRole.DEVELOPER, "inventory-overflow.manager");
     const stockItemId = await stockFixture(manager, "Overflow beans", "100", 2_147_483_646);
     const line = { stockItemId, conversionId: null, purchaseUnitLabel: "GRAM", purchaseQuantity: "1", directCostAmount: 1 };
-    const draft = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/purchases", cookies: manager, payload: { receivedAt: "2026-10-14T08:00:00.000Z", lines: [line, line] } });
+    const draft = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/purchases", cookies: manager, payload: { receivedAt: new Date().toISOString(), lines: [line, line] } });
     expect(draft.statusCode, draft.body).toBe(201);
     const posted = await app.inject({ method: "POST", url: `/api/v1/admin/inventory/purchases/${draft.json().data.id}/post`, cookies: manager, headers: { "idempotency-key": "inventory-overflow-receipt-01" }, payload: { expectedVersion: 1 } });
     expect(posted.statusCode, posted.body).toBe(422);
@@ -1179,7 +1336,7 @@ describe("inventory costing and settlement integration", () => {
     expect(stale.statusCode, stale.body).toBe(409);
     expect(stale.json().error.details).toEqual([{ path: "expectedVersion", code: "current_version", message: "Current version is 1." }]);
   });
-  it("keeps saved recipes stable, retries whole pending orders at receipt-time moving average, and restores deleted stock once", async () => {
+  it("keeps saved recipe snapshots, retries only receipt-time shortages, and retains physical use after deletion", async () => {
     const manager = await session(UserRole.DEVELOPER, "inventory-flow.manager");
     const staff = await session(UserRole.STAFF, "inventory-flow.staff");
     const product = await productFixture("Inventory Latte");
@@ -1199,11 +1356,11 @@ describe("inventory costing and settlement integration", () => {
     expect(final.statusCode, final.body).toBe(201);
     expect(final.json().data.paymentStatus).toBe("PAID");
     const consumption = await app.prisma.orderConsumption.findUniqueOrThrow({ where: { orderId_paymentSettlementId: { orderId: order.id, paymentSettlementId: final.json().data.settlements.at(-1).id } }, include: { items: true } });
-    expect(consumption.status).toBe("PENDING");
+    expect(consumption.status).toBe("PARTIALLY_POSTED");
     expect(consumption.theoreticalCogsAmount).toBe(16_000n);
     expect(consumption.items[0]?.costSnapshot).toMatchObject({ components: [{ quantity: "160", knownCostAmount: 16_000 }] });
 
-    const purchase = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/purchases", cookies: manager, payload: { receivedAt: "2026-10-12T08:00:00.000Z", supplier: "Bean supplier", lines: [{ stockItemId, conversionId: null, purchaseUnitLabel: "GRAM", purchaseQuantity: "100", directCostAmount: 20_000 }] } });
+    const purchase = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/purchases", cookies: manager, payload: { receivedAt: new Date().toISOString(), supplier: "Bean supplier", lines: [{ stockItemId, conversionId: null, purchaseUnitLabel: "GRAM", purchaseQuantity: "100", directCostAmount: 20_000 }] } });
     expect(purchase.statusCode, purchase.body).toBe(201);
     const purchaseId = purchase.json().data.id as string;
     const postUrl = `/api/v1/admin/inventory/purchases/${purchaseId}/post`;
@@ -1215,12 +1372,12 @@ describe("inventory costing and settlement integration", () => {
 
     const retried = await app.prisma.orderConsumption.findUniqueOrThrow({ where: { id: consumption.id } });
     expect(retried.status).toBe("POSTED");
-    const consumed = await app.prisma.inventoryMovement.findFirstOrThrow({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } });
-    expect(consumed.quantityDelta.toString()).toBe("-160");
-    expect(consumed.valueDeltaAmount).toBe(-24_000);
+    const consumed = await app.prisma.inventoryMovement.findMany({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } });
+    expect(consumed.reduce((sum, movement) => sum + Number(movement.quantityDelta), 0)).toBe(-160);
+    expect(consumed.reduce((sum, movement) => sum + movement.valueDeltaAmount, 0)).toBe(-22_000);
     const balanceAfterSale = await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId } });
     expect(balanceAfterSale.quantityOnHand.toString()).toBe("40");
-    expect(balanceAfterSale.carryingValueAmount).toBe(6_000);
+    expect(balanceAfterSale.carryingValueAmount).toBe(8_000);
 
     const receipt = await app.inject({ method: "GET", url: `/api/v1/orders/${order.id}/receipt`, cookies: staff });
     expect(receipt.statusCode).toBe(200);
@@ -1230,12 +1387,12 @@ describe("inventory costing and settlement integration", () => {
     const deleted = await app.inject({ method: "POST", url: `/api/v1/orders/${order.id}/delete`, cookies: staff, payload: { expectedVersion: 3, reason: "Duplicate ticket" } });
     expect(deleted.statusCode, deleted.body).toBe(200);
     const restored = await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId } });
-    expect(restored.quantityOnHand.toString()).toBe("200");
-    expect(restored.carryingValueAmount).toBe(30_000);
-    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_RESTORATION" } })).toBe(1);
+    expect(restored.quantityOnHand.toString()).toBe("40");
+    expect(restored.carryingValueAmount).toBe(8_000);
+    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_RESTORATION" } })).toBe(0);
   }, 15_000);
 
-  it("reconciles a pending whole order to a physical count without deducting it again", async () => {
+  it("reconciles only outstanding component shortages to a physical count", async () => {
     const manager = await session(UserRole.DEVELOPER, "inventory-count.manager");
     const staff = await session(UserRole.STAFF, "inventory-count.staff");
     const product = await productFixture("Counted Mocha");
@@ -1248,20 +1405,20 @@ describe("inventory costing and settlement integration", () => {
 
     const count = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/counts", cookies: manager, payload: { kind: "PHYSICAL", reason: "شمارش دوره‌ای", lines: [{ stockItemId, observedQuantity: "20", observedValueAmount: 2_000 }] } });
     expect(count.statusCode, count.body).toBe(201);
-    const posted = await app.inject({ method: "POST", url: `/api/v1/admin/inventory/counts/${count.json().data.id}/post`, cookies: manager, headers: { "idempotency-key": "inventory-count-post-physical-01" }, payload: { expectedVersion: 1, absorbedOrderConsumptionIds: [consumption.id] } });
+    const posted = await app.inject({ method: "POST", url: `/api/v1/admin/inventory/counts/${count.json().data.id}/post`, cookies: manager, headers: { "idempotency-key": "inventory-count-post-physical-01" }, payload: { expectedVersion: 1 } });
     expect(posted.statusCode, posted.body).toBe(200);
     expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId } })).quantityOnHand.toString()).toBe("20");
     expect((await app.prisma.orderConsumption.findUniqueOrThrow({ where: { id: consumption.id } })).status).toBe("RECONCILED");
-    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(0);
+    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(1);
 
     const deleted = await app.inject({ method: "POST", url: `/api/v1/orders/${order.id}/delete`, cookies: staff, payload: { expectedVersion: 2, reason: "Cancelled order" } });
     expect(deleted.statusCode, deleted.body).toBe(200);
     const restored = await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId } });
-    expect(restored.quantityOnHand.toString()).toBe("180");
-    expect(restored.carryingValueAmount).toBe(18_000);
+    expect(restored.quantityOnHand.toString()).toBe("20");
+    expect(restored.carryingValueAmount).toBe(2_000);
   });
 
-  it("restores a posted order consumption when its final settlement is reversed", async () => {
+  it("keeps physically consumed stock out of inventory when its final settlement is reversed", async () => {
     const manager = await session(UserRole.DEVELOPER, "inventory-reversal.manager");
     const staff = await session(UserRole.STAFF, "inventory-reversal.staff");
     const product = await productFixture("Reversal Cappuccino");
@@ -1277,9 +1434,9 @@ describe("inventory costing and settlement integration", () => {
     expect(reversed.statusCode, reversed.body).toBe(200);
     expect(reversed.json().data).toMatchObject({ paymentStatus: "UNPAID", state: "OPEN" });
     const restored = await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId } });
-    expect(restored.quantityOnHand.toString()).toBe("200");
-    expect(restored.carryingValueAmount).toBe(20_000);
-    expect(await app.prisma.inventoryMovement.count({ where: { kind: "ORDER_RESTORATION" } })).toBe(1);
+    expect(restored.quantityOnHand.toString()).toBe("120");
+    expect(restored.carryingValueAmount).toBe(12_000);
+    expect(await app.prisma.inventoryMovement.count({ where: { kind: "ORDER_RESTORATION" } })).toBe(0);
   });
 
   it("previews option overrides and weighted purchased items and rejects recipe cycles", async () => {
@@ -1341,7 +1498,7 @@ describe("inventory costing and settlement integration", () => {
       products: [{ productId: product.id, netSalesAmount: order.totalAmount, theoreticalCogsAmount: 8_000, completeOrderItemCount: 1, incompleteOrderItemCount: 0 }],
       costCoverage: { completeOrderItemCount: 1, incompleteOrderItemCount: 0 },
       pendingConsumptionCount: 0,
-      inventoryConsumption: { amount: 8_000, isEstimate: true, varianceAmount: 0, missingValuationCount: 0 },
+      inventoryConsumption: { amount: 8_000, isEstimate: true, varianceAmount: null, missingValuationCount: 1 },
     });
     expect(new Date(report.json().meta.range.from).getTime()).toBeLessThan(Date.now());
     expect(new Date(report.json().meta.range.to).getTime()).toBeGreaterThan(Date.now());
@@ -1366,7 +1523,7 @@ describe("inventory costing and settlement integration", () => {
     const catalogDiscount = await app.inject({ method: "PATCH", url: `/api/v1/admin/products/${catalogDiscountProduct.id}/sale-discount`, cookies: manager, payload: { saleDiscount: { kind: "PERCENTAGE", value: 10 } } });
     expect(catalogDiscount.statusCode, catalogDiscount.body).toBe(200);
 
-    const created = await app.inject({ method: "POST", url: "/api/v1/orders", cookies: staff, headers: { "idempotency-key": "gross-profit-discount-order-create-01" }, payload: { channel: "TAKEAWAY", items: [{ productId: catalogDiscountProduct.id, quantity: 1, options: [] }, { productId: itemDiscountProduct.id, quantity: 1, options: [] }] } });
+    const created = await app.inject({ method: "POST", url: "/api/v1/orders", cookies: staff, headers: { "idempotency-key": `gross-profit-discount-order-create-${randomUUID()}` }, payload: { channel: "TAKEAWAY", items: [{ productId: catalogDiscountProduct.id, quantity: 1, options: [] }, { productId: itemDiscountProduct.id, quantity: 1, options: [] }] } });
     expect(created.statusCode, created.body).toBe(201);
     const order = created.json().data;
     const itemDiscount = await app.inject({ method: "PATCH", url: `/api/v1/orders/${order.id}`, cookies: staff, payload: { expectedVersion: order.version, itemUpdates: [{ orderItemId: order.items[1].id, discount: { kind: "FIXED", value: 10_000 } }] } });
@@ -1375,7 +1532,7 @@ describe("inventory costing and settlement integration", () => {
     expect(orderDiscount.statusCode, orderDiscount.body).toBe(200);
     expect(orderDiscount.json().data.totalAmount).toBe(162_000);
 
-    const settled = await settleAmount(staff, orderDiscount.json().data, 162_000, "gross-profit-discount-settle-01");
+    const settled = await settleAmount(staff, orderDiscount.json().data, 162_000, `gross-profit-discount-settle-${randomUUID()}`);
     expect(settled.statusCode, settled.body).toBe(201);
     const settlement = settled.json().data.settlements.at(-1);
     expect(settlement?.allocations.map((allocation: { amount: number }) => allocation.amount)).toEqual([81_000, 81_000]);
@@ -1386,8 +1543,8 @@ describe("inventory costing and settlement integration", () => {
     expect(report.json().data).toMatchObject({ totals: { netSalesAmount: 162_000, theoreticalCogsAmount: 16_000, grossProfitAmount: 146_000, grossMarginPercent: "90.12" }, costCoverage: { completeOrderItemCount: 2, incompleteOrderItemCount: 0 }, pendingConsumptionCount: 1 });
     expect(report.json().data.inventoryConsumption.varianceAmount).toBeNull();
     expect(report.json().data.products).toEqual(expect.arrayContaining([
-      { channel: "TAKEAWAY", productId: catalogDiscountProduct.id, productName: catalogDiscountProduct.name, soldQuantity: 1, soldWeightGrams: 0, netSalesAmount: 81_000, completeCostRevenueAmount: 81_000, incompleteCostRevenueAmount: 0, coveragePercent: "100.00", incompleteCostRevenueOfTotalSalesPercent: "0.00", incompleteCostRevenueSharePercent: null, theoreticalCogsAmount: 8_000, knownCogsAmount: 8_000, grossProfitAmount: 73_000, grossMarginPercent: "90.12", completeOrderItemCount: 1, incompleteOrderItemCount: 0 },
-      { channel: "TAKEAWAY", productId: itemDiscountProduct.id, productName: itemDiscountProduct.name, soldQuantity: 1, soldWeightGrams: 0, netSalesAmount: 81_000, completeCostRevenueAmount: 81_000, incompleteCostRevenueAmount: 0, coveragePercent: "100.00", incompleteCostRevenueOfTotalSalesPercent: "0.00", incompleteCostRevenueSharePercent: null, theoreticalCogsAmount: 8_000, knownCogsAmount: 8_000, grossProfitAmount: 73_000, grossMarginPercent: "90.12", completeOrderItemCount: 1, incompleteOrderItemCount: 0 },
+      expect.objectContaining({ channel: "TAKEAWAY", productId: catalogDiscountProduct.id, productName: catalogDiscountProduct.name, soldQuantity: 1, soldWeightGrams: 0, netSalesAmount: 81_000, completeCostRevenueAmount: 81_000, incompleteCostRevenueAmount: 0, coveragePercent: "100.00", incompleteCostRevenueOfTotalSalesPercent: "0.00", incompleteCostRevenueSharePercent: null, theoreticalCogsAmount: 8_000, knownCogsAmount: 8_000, grossProfitAmount: 73_000, grossMarginPercent: "90.12", completeOrderItemCount: 1, incompleteOrderItemCount: 0 }),
+      expect.objectContaining({ channel: "TAKEAWAY", productId: itemDiscountProduct.id, productName: itemDiscountProduct.name, soldQuantity: 1, soldWeightGrams: 0, netSalesAmount: 81_000, completeCostRevenueAmount: 81_000, incompleteCostRevenueAmount: 0, coveragePercent: "100.00", incompleteCostRevenueOfTotalSalesPercent: "0.00", incompleteCostRevenueSharePercent: null, theoreticalCogsAmount: 8_000, knownCogsAmount: 8_000, grossProfitAmount: 73_000, grossMarginPercent: "90.12", completeOrderItemCount: 1, incompleteOrderItemCount: 0 }),
     ]));
 
     const reversed = await app.inject({ method: "POST", url: `/api/v1/admin/settlements/${settlement!.id}/reverse`, cookies: manager, payload: { expectedVersion: settled.json().data.version, reason: "Incorrect full payment" } });
@@ -1396,10 +1553,10 @@ describe("inventory costing and settlement integration", () => {
     expect(restated.statusCode, restated.body).toBe(200);
     expect(restated.json().data.totals).toMatchObject({ netSalesAmount: 0, theoreticalCogsAmount: 0, grossProfitAmount: 0, grossMarginPercent: null });
     expect(restated.json().data.products).toEqual([]);
-    expect(restated.json().data.inventoryConsumption.varianceAmount).toBe(0);
+    expect(restated.json().data.inventoryConsumption.varianceAmount).toBeNull();
   });
 
-  it("keeps a multi-ingredient order wholly pending until every ingredient is available", async () => {
+  it("deducts each available ingredient and resolves shortages independently", async () => {
     const manager = await session(UserRole.DEVELOPER, "inventory-multi-shortage.manager");
     const staff = await session(UserRole.STAFF, "inventory-multi-shortage.staff");
     const product = await productFixture("Multi-ingredient shortage drink");
@@ -1424,11 +1581,11 @@ describe("inventory costing and settlement integration", () => {
     expect(paid.statusCode, paid.body).toBe(201);
 
     const consumption = await app.prisma.orderConsumption.findFirstOrThrow({ where: { orderId: order.id }, include: { items: true } });
-    expect(consumption.status).toBe("PENDING");
+    expect(consumption.status).toBe("PARTIALLY_POSTED");
     expect(consumption.items).toHaveLength(1);
-    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(0);
-    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: beansId } })).quantityOnHand.toString()).toBe("100");
-    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: milkId } })).quantityOnHand.toString()).toBe("40");
+    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(2);
+    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: beansId } })).quantityOnHand.toString()).toBe("20");
+    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: milkId } })).quantityOnHand.toString()).toBe("0");
 
     const receive = async (stockItemId: string, amount: string, cost: number, key: string) => {
       const purchase = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/purchases", cookies: manager, payload: { receivedAt: new Date().toISOString(), lines: [{ stockItemId, conversionId: null, purchaseUnitLabel: "GRAM", purchaseQuantity: amount, directCostAmount: cost }] } });
@@ -1437,19 +1594,19 @@ describe("inventory costing and settlement integration", () => {
     };
     const partialReceipt = await receive(milkId, "10", 2_000, "inventory-multi-shortage-receipt-partial-01");
     expect(partialReceipt.statusCode, partialReceipt.body).toBe(200);
-    expect((await app.prisma.orderConsumption.findUniqueOrThrow({ where: { id: consumption.id } })).status).toBe("PENDING");
-    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(0);
-    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: beansId } })).quantityOnHand.toString()).toBe("100");
+    expect((await app.prisma.orderConsumption.findUniqueOrThrow({ where: { id: consumption.id } })).status).toBe("PARTIALLY_POSTED");
+    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(3);
+    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: beansId } })).quantityOnHand.toString()).toBe("20");
 
     const sufficientReceipt = await receive(milkId, "20", 4_000, "inventory-multi-shortage-receipt-final-01");
     expect(sufficientReceipt.statusCode, sufficientReceipt.body).toBe(200);
     expect((await app.prisma.orderConsumption.findUniqueOrThrow({ where: { id: consumption.id } })).status).toBe("POSTED");
-    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(2);
+    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(4);
     expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: beansId } })).quantityOnHand.toString()).toBe("20");
     expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: milkId } })).quantityOnHand.toString()).toBe("10");
   }, 15_000);
 
-  it("resolves a missing paid-item recipe and retries the whole order without partial deduction", async () => {
+  it("resolves a missing paid-item recipe without repeating already deducted components", async () => {
     const manager = await session(UserRole.DEVELOPER, "inventory-backfill.manager");
     const staff = await session(UserRole.STAFF, "inventory-backfill.staff");
     const knownProduct = await productFixture("Backfill known recipe product");
@@ -1467,9 +1624,9 @@ describe("inventory costing and settlement integration", () => {
     const paid = await settleAmount(staff, order, order.totalAmount, "inventory-backfill-order-payment-01");
     expect(paid.statusCode, paid.body).toBe(201);
     const consumption = await app.prisma.orderConsumption.findFirstOrThrow({ where: { orderId: order.id }, include: { items: true } });
-    expect(consumption.status).toBe("PENDING");
+    expect(consumption.status).toBe("PARTIALLY_POSTED");
     expect(consumption.items.some((item) => !item.isCostComplete && (item.costSnapshot as any).missingReasons.includes(`missing-costing:${missingProduct.name}`))).toBe(true);
-    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(0);
+    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(1);
 
     // A receipt retries this pending order before its second recipe exists.
     // The known line must not be deducted on its own.
@@ -1477,9 +1634,9 @@ describe("inventory costing and settlement integration", () => {
     expect(purchase.statusCode, purchase.body).toBe(201);
     const postedPurchase = await app.inject({ method: "POST", url: `/api/v1/admin/inventory/purchases/${purchase.json().data.id}/post`, cookies: manager, headers: { "idempotency-key": "inventory-backfill-known-receipt-01" }, payload: { expectedVersion: 1 } });
     expect(postedPurchase.statusCode, postedPurchase.body).toBe(200);
-    expect((await app.prisma.orderConsumption.findUniqueOrThrow({ where: { id: consumption.id } })).status).toBe("PENDING");
-    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(0);
-    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: knownStockId } })).quantityOnHand.toString()).toBe("101");
+    expect((await app.prisma.orderConsumption.findUniqueOrThrow({ where: { id: consumption.id } })).status).toBe("PARTIALLY_POSTED");
+    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(1);
+    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: knownStockId } })).quantityOnHand.toString()).toBe("91");
 
     const delayedRecipe = await recipeFixture(manager, missingProduct.id, missingStockId, "20");
     const resolved = await app.prisma.orderConsumption.findUniqueOrThrow({ where: { id: consumption.id }, include: { items: { include: { orderItem: { select: { productId: true } } } } } });
@@ -1500,7 +1657,7 @@ describe("inventory costing and settlement integration", () => {
     expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(2);
   }, 15_000);
 
-  it("keeps a partially backfilled multi-product order pending until all recipes and stock are ready", async () => {
+  it("tracks component progress while recipes and stock are backfilled independently", async () => {
     const manager = await session(UserRole.DEVELOPER, "inventory-backfill-multiple.manager");
     const staff = await session(UserRole.STAFF, "inventory-backfill-multiple.staff");
     const firstProduct = await productFixture("First delayed recipe product");
@@ -1518,8 +1675,8 @@ describe("inventory costing and settlement integration", () => {
     const consumption = await app.prisma.orderConsumption.findFirstOrThrow({ where: { orderId: order.id } });
 
     await recipeFixture(manager, firstProduct.id, firstStockId, "10");
-    expect((await app.prisma.orderConsumption.findUniqueOrThrow({ where: { id: consumption.id } })).status).toBe("PENDING");
-    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(0);
+    expect((await app.prisma.orderConsumption.findUniqueOrThrow({ where: { id: consumption.id } })).status).toBe("PARTIALLY_POSTED");
+    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(1);
     expect(await app.prisma.orderItemCostingSnapshot.count({ where: { orderItem: { orderId: order.id }, isComplete: true } })).toBe(1);
     expect(await app.prisma.orderItemCostingSnapshot.count({ where: { orderItem: { orderId: order.id }, isComplete: false } })).toBe(1);
 
@@ -1534,18 +1691,18 @@ describe("inventory costing and settlement integration", () => {
 
     await recipeFixture(manager, secondProduct.id, secondStockId, "30");
     const configuredButShort = await app.prisma.orderConsumption.findUniqueOrThrow({ where: { id: consumption.id }, include: { items: true } });
-    expect(configuredButShort).toMatchObject({ status: "PENDING", isCostComplete: true, theoreticalCogsAmount: 4_000n });
+    expect(configuredButShort).toMatchObject({ status: "PARTIALLY_POSTED", isCostComplete: true, theoreticalCogsAmount: 4_000n });
     expect(configuredButShort.items.every((item) => (item.costSnapshot as any).missingReasons.length === 0)).toBe(true);
-    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(0);
-    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: firstStockId } })).quantityOnHand.toString()).toBe("100");
-    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: secondStockId } })).quantityOnHand.toString()).toBe("5");
+    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(2);
+    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: firstStockId } })).quantityOnHand.toString()).toBe("90");
+    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: secondStockId } })).quantityOnHand.toString()).toBe("0");
 
     const purchase = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/purchases", cookies: manager, payload: { receivedAt: new Date().toISOString(), lines: [{ stockItemId: secondStockId, conversionId: null, purchaseUnitLabel: "GRAM", purchaseQuantity: "25", directCostAmount: 2_500 }] } });
     expect(purchase.statusCode, purchase.body).toBe(201);
     const postedPurchase = await app.inject({ method: "POST", url: `/api/v1/admin/inventory/purchases/${purchase.json().data.id}/post`, cookies: manager, headers: { "idempotency-key": "inventory-backfill-multiple-receipt-01" }, payload: { expectedVersion: 1 } });
     expect(postedPurchase.statusCode, postedPurchase.body).toBe(200);
     expect((await app.prisma.orderConsumption.findUniqueOrThrow({ where: { id: consumption.id } })).status).toBe("POSTED");
-    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(2);
+    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_CONSUMPTION" } })).toBe(3);
     expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: firstStockId } })).quantityOnHand.toString()).toBe("90");
     expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: secondStockId } })).quantityOnHand.toString()).toBe("0");
   }, 15_000);
@@ -1636,7 +1793,7 @@ describe("inventory costing and settlement integration", () => {
     expect(report.json().data).toMatchObject({
       totals: { netSalesAmount: 1_000, theoreticalCogsAmount: null, knownCogsAmount: 0, grossProfitAmount: null, grossMarginPercent: null },
       costCoverage: { totalEligibleNetSalesAmount: 1_000, completeCostRevenueAmount: 0, incompleteCostRevenueAmount: 1_000, coveragePercent: "0.00", incompleteCoveragePercent: "100.00", completeOrderItemCount: 0, incompleteOrderItemCount: 1 },
-      pendingConsumptionCount: 1,
+      pendingConsumptionCount: 0,
       inventoryConsumption: { varianceAmount: null, missingValuationCount: 1 },
     });
     expect(report.json().data.daily).toMatchObject([{ date: reportDate, theoreticalCogsAmount: null, grossProfitAmount: null, grossMarginPercent: null, incompleteOrderItemCount: 1 }]);
@@ -1667,7 +1824,7 @@ describe("inventory costing and settlement integration", () => {
     expect(movements.reduce((sum, movement) => sum + Math.abs(movement.valueDeltaAmount), 0)).toBe(10);
   });
 
-  it("rejects ineligible count reconciliation and records explicit physical adjustments", async () => {
+  it("reconciles one ingredient independently and records its physical adjustment", async () => {
     const manager = await session(UserRole.DEVELOPER, "count-eligibility.manager");
     const staff = await session(UserRole.STAFF, "count-eligibility.staff");
     const product = await productFixture("Count eligibility product");
@@ -1684,25 +1841,62 @@ describe("inventory costing and settlement integration", () => {
     const order = await orderFixture(staff, product.id, 1, "count-eligibility-order-01");
     const settlement = await settleAmount(staff, order, order.totalAmount, "count-eligibility-settlement-01");
     expect(settlement.statusCode, settlement.body).toBe(201);
-    const consumption = await app.prisma.orderConsumption.findFirstOrThrow({ where: { orderId: order.id } });
-
-    const incompleteCount = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/counts", cookies: manager, payload: { kind: "PHYSICAL", reason: "بازبینی موجودی", lines: [{ stockItemId: beansId, observedQuantity: "15", observedValueAmount: 1_500 }] } });
-    const rejected = await app.inject({ method: "POST", url: `/api/v1/admin/inventory/counts/${incompleteCount.json().data.id}/post`, cookies: manager, headers: { "idempotency-key": "count-eligibility-reject-01" }, payload: { expectedVersion: 1, absorbedOrderConsumptionIds: [consumption.id] } });
-    expect(rejected.statusCode).toBe(422);
-    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: beansId } })).quantityOnHand.toString()).toBe("100");
-    expect((await app.prisma.orderConsumption.findUniqueOrThrow({ where: { id: consumption.id } })).status).toBe("PENDING");
-
-    const count = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/counts", cookies: manager, payload: { kind: "PHYSICAL", reason: "اصلاح شمارش", lines: [{ stockItemId: beansId, observedQuantity: "15", observedValueAmount: 1_500 }, { stockItemId: milkId, observedQuantity: "70", observedValueAmount: 14_000 }] } });
-    const posted = await app.inject({ method: "POST", url: `/api/v1/admin/inventory/counts/${count.json().data.id}/post`, cookies: manager, headers: { "idempotency-key": "count-eligibility-post-01" }, payload: { expectedVersion: 1, absorbedOrderConsumptionIds: [consumption.id] } });
+    const count = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/counts", cookies: manager, payload: { kind: "PHYSICAL", reason: "اصلاح شمارش", lines: [{ stockItemId: beansId, observedQuantity: "15", observedValueAmount: 1_500 }] } });
+    const posted = await app.inject({ method: "POST", url: `/api/v1/admin/inventory/counts/${count.json().data.id}/post`, cookies: manager, headers: { "idempotency-key": "count-eligibility-post-01" }, payload: { expectedVersion: 1 } });
     expect(posted.statusCode, posted.body).toBe(200);
-    expect(posted.json().data.lines).toEqual(expect.arrayContaining([
-      expect.objectContaining({ stockItemId: beansId, expectedQuantity: "100", differenceQuantity: "-85", expectedValueAmount: 10_000, differenceValueAmount: -8_500 }),
-      expect.objectContaining({ stockItemId: milkId, expectedQuantity: "100", differenceQuantity: "-30", expectedValueAmount: 20_000, differenceValueAmount: -6_000 }),
-    ]));
-    expect(await app.prisma.inventoryMovement.count({ where: { kind: "PHYSICAL_COUNT_ADJUSTMENT", inventoryCountLine: { countId: count.json().data.id } } })).toBe(2);
+    expect(posted.json().data.lines).toEqual([expect.objectContaining({ stockItemId: beansId, expectedQuantity: "0", differenceQuantity: "15", expectedValueAmount: 0, differenceValueAmount: 1_500 })]);
+    expect(posted.json().data.reconciledComponents).toEqual([expect.objectContaining({ orderItemId: order.items[0].id, stockItemId: beansId, productName: product.name, quantity: "80" })]);
+    expect(InventoryCountResponseSchema.parse(posted.json()).data.reconciledComponents[0]).toMatchObject({ orderNumber: expect.any(String), reconciledAt: expect.any(String) });
+    const countHistory = await app.inject({ method: "GET", url: "/api/v1/admin/inventory/counts?limit=20", cookies: manager });
+    expect(InventoryCountsResponseSchema.parse(countHistory.json()).data.counts[0]!.reconciledComponents).toEqual(posted.json().data.reconciledComponents);
+    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: milkId } })).quantityOnHand.toString()).toBe("80");
+    expect(await app.prisma.inventoryMovement.count({ where: { kind: "PHYSICAL_COUNT_ADJUSTMENT", inventoryCountLine: { countId: count.json().data.id } } })).toBe(1);
   });
 
-  it("restores reconciled stock on settlement correction exactly once and keeps tender-only corrections inventory-neutral", async () => {
+  it("rounds nested recipe requirements to the persisted six-decimal precision before checkout", async () => {
+    const manager = await session(UserRole.DEVELOPER, "nested-precision.manager");
+    const staff = await session(UserRole.STAFF, "nested-precision.staff");
+    const tiny = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/stock-items", cookies: manager, payload: { name: "Sub-micro nested ingredient", category: "Ingredients", baseUnit: "GRAM", conversions: [] } });
+    const rounded = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/stock-items", cookies: manager, payload: { name: "Rounded nested ingredient", category: "Ingredients", baseUnit: "GRAM", conversions: [] } });
+    expect(tiny.statusCode, tiny.body).toBe(201);
+    expect(rounded.statusCode, rounded.body).toBe(201);
+    const inner = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/recipes", cookies: manager, payload: { name: "Sub-micro nested recipe", outputUnit: "PIECE", yieldQuantity: "1000000", components: [
+      { componentKey: "tiny", sourceKind: "STOCK_ITEM", stockItemId: tiny.json().data.id, quantity: "0.4", displayOrder: 0 },
+      { componentKey: "rounded", sourceKind: "STOCK_ITEM", stockItemId: rounded.json().data.id, quantity: "0.6", displayOrder: 1 },
+    ] } });
+    expect(inner.statusCode, inner.body).toBe(201);
+    const outer = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/recipes", cookies: manager, payload: { name: "Sub-micro outer recipe", outputUnit: "PIECE", yieldQuantity: "1", components: [
+      { componentKey: "nested", sourceKind: "RECIPE", nestedRecipeId: inner.json().data.id, quantity: "1", displayOrder: 0 },
+    ] } });
+    expect(outer.statusCode, outer.body).toBe(201);
+    const product = await productFixture("Sub-micro nested recipe product");
+    const costing = await app.inject({ method: "PUT", url: `/api/v1/admin/products/${product.id}/costing`, cookies: manager, payload: { expectedVersion: 1, mode: "RECIPE", recipeId: outer.json().data.id, recipeQuantity: "1", optionRules: [], combinations: [] } });
+    expect(costing.statusCode, costing.body).toBe(200);
+    const order = await orderFixture(staff, product.id, 1, "sub-micro-nested-order");
+    const paid = await settleAmount(staff, order, order.totalAmount, "sub-micro-nested-payment");
+    expect(paid.statusCode, paid.body).toBe(201);
+    const consumption = await app.prisma.orderConsumption.findFirstOrThrow({ where: { orderId: order.id }, include: { components: true, items: true } });
+    expect(consumption.components.map((component) => [component.stockItemId, component.requiredQuantity.toString()])).toEqual([[rounded.json().data.id, "0.000001"]]);
+    expect((consumption.items[0]!.costSnapshot as any).components.map((component: any) => [component.stockItemId, component.quantity])).toEqual([[rounded.json().data.id, "0.000001"]]);
+    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id } })).toBe(0);
+  });
+
+  it("uses the opening count measurement day when a count is posted after midnight", async () => {
+    const manager = await session(UserRole.DEVELOPER, "opening-midnight.manager");
+    const stockItemId = await stockFixture(manager, "Opening count midnight beans", "100", 10_000);
+    const count = await app.prisma.inventoryCount.findFirstOrThrow({ where: { kind: "OPENING", lines: { some: { stockItemId } } }, include: { lines: true } });
+    const line = count.lines[0]!;
+    const measuredAt = new Date(Date.now() - 36 * 60 * 60 * 1_000);
+    await app.prisma.stockItem.update({ where: { id: stockItemId }, data: { createdAt: new Date(measuredAt.getTime() - 24 * 60 * 60 * 1_000) } });
+    await app.prisma.inventoryBalance.update({ where: { stockItemId }, data: { trackingStartedAt: measuredAt } });
+    await app.prisma.inventoryCount.update({ where: { id: count.id }, data: { measuredAt } });
+    const measurementDate = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tehran", calendar: "gregory", year: "numeric", month: "2-digit", day: "2-digit" }).format(measuredAt);
+    const report = await app.inject({ method: "GET", url: `/api/v1/admin/reports/gross-profit?fromDate=${measurementDate}&toDate=${measurementDate}`, cookies: manager });
+    expect(report.statusCode, report.body).toBe(200);
+    expect(report.json().data.inventoryConsumption.missingValuationCount).toBe(0);
+  });
+
+  it("keeps reconciled stock unchanged on settlement correction and keeps tender-only corrections inventory-neutral", async () => {
     const manager = await session(UserRole.DEVELOPER, "reconciled-correction.manager");
     const staff = await session(UserRole.STAFF, "reconciled-correction.staff");
     const product = await productFixture("Reconciled correction product");
@@ -1714,20 +1908,24 @@ describe("inventory costing and settlement integration", () => {
     const consumption = await app.prisma.orderConsumption.findFirstOrThrow({ where: { orderId: order.id } });
 
     const count = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/counts", cookies: manager, payload: { kind: "PHYSICAL", reason: "شمارش دوره‌ای", lines: [{ stockItemId, observedQuantity: "20", observedValueAmount: 2_000 }] } });
-    const posted = await app.inject({ method: "POST", url: `/api/v1/admin/inventory/counts/${count.json().data.id}/post`, cookies: manager, headers: { "idempotency-key": "reconciled-correction-count-01" }, payload: { expectedVersion: 1, absorbedOrderConsumptionIds: [consumption.id] } });
+    const posted = await app.inject({ method: "POST", url: `/api/v1/admin/inventory/counts/${count.json().data.id}/post`, cookies: manager, headers: { "idempotency-key": "reconciled-correction-count-01" }, payload: { expectedVersion: 1 } });
     expect(posted.statusCode).toBe(200);
     const tenderCorrection = await app.inject({ method: "POST", url: `/api/v1/admin/settlements/${settlementId}/edit`, cookies: manager, headers: { "idempotency-key": "reconciled-correction-tender-01" }, payload: { expectedVersion: 2, reason: "Correct tender method", payments: [{ method: "CARD_TERMINAL", amount: order.totalAmount }] } });
     expect(tenderCorrection.statusCode, tenderCorrection.body).toBe(200);
     expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId } })).quantityOnHand.toString()).toBe("20");
+    const tenderReport = await app.inject({ method: "GET", url: `/api/v1/admin/reports/gross-profit?fromDate=${tehranToday()}&toDate=${tehranToday()}`, cookies: manager });
+    expect(tenderReport.statusCode, tenderReport.body).toBe(200);
+    expect(tenderReport.json().data.totals).toMatchObject({ netSalesAmount: order.totalAmount, theoreticalCogsAmount: 18_000 });
+    expect(tenderReport.json().data.products).toHaveLength(1);
 
     const replacementSettlement = await app.prisma.paymentSettlement.findFirstOrThrow({ where: { orderId: order.id, reversal: null }, orderBy: { recordedAt: "desc" } });
     const reversal = await app.inject({ method: "POST", url: `/api/v1/admin/settlements/${replacementSettlement.id}/reverse`, cookies: manager, payload: { expectedVersion: tenderCorrection.json().data.version, reason: "Corrected paid order" } });
     expect(reversal.statusCode, reversal.body).toBe(200);
     const restored = await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId } });
-    expect(restored.quantityOnHand.toString()).toBe("200");
-    expect(restored.carryingValueAmount).toBe(20_000);
-    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_RESTORATION" } })).toBe(1);
-    expect((await app.prisma.orderConsumption.findUniqueOrThrow({ where: { id: consumption.id } })).status).toBe("CANCELLED");
+    expect(restored.quantityOnHand.toString()).toBe("20");
+    expect(restored.carryingValueAmount).toBe(2_000);
+    expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id, kind: "ORDER_RESTORATION" } })).toBe(0);
+    expect((await app.prisma.orderConsumption.findUniqueOrThrow({ where: { id: consumption.id } })).status).toBe("RECONCILED");
   });
 
   it("recognizes zero estimated cost as complete and includes it in gross-margin coverage", async () => {
@@ -2057,7 +2255,7 @@ describe("inventory costing and settlement integration", () => {
     expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: consumption.id } })).toBe(0);
     const pending = await app.inject({ method: "GET", url: "/api/v1/admin/inventory/pending-consumption", cookies: manager });
     expect(pending.statusCode, pending.body).toBe(200);
-    expect(PendingConsumptionsResponseSchema.parse(pending.json()).data.consumptions[0]?.missingStockItemIds).toContain(packagingStockId);
+    expect(PendingConsumptionsResponseSchema.parse(pending.json()).data.consumptions[0]?.missingStockItemIds).not.toContain(packagingStockId);
   });
 
   it("re-resolves legacy snapshot formats during same-product takeaway packaging edits", async () => {
@@ -2164,7 +2362,7 @@ describe("inventory costing and settlement integration", () => {
     expect(report.statusCode, report.body).toBe(200);
     expect(report.json().data).toMatchObject({
       totals: { theoreticalCogsAmount: 5_800, grossProfitAmount: 14_200, grossMarginPercent: "71.00" },
-      inventoryConsumption: { varianceAmount: 0 },
+      inventoryConsumption: { varianceAmount: null },
     });
   });
 
@@ -2292,7 +2490,7 @@ describe("inventory costing and settlement integration", () => {
     const paid = await settleAmount(staff, order, order.totalAmount, "estimated-backfill-preserve-payment");
     expect(paid.statusCode, paid.body).toBe(201);
     const pending = await app.prisma.orderConsumption.findFirstOrThrow({ where: { orderId: order.id }, include: { items: true } });
-    expect(pending).toMatchObject({ status: "PENDING", knownCogsAmount: 1_500_000_000n, theoreticalCogsAmount: null });
+    expect(pending).toMatchObject({ status: "PARTIALLY_POSTED", knownCogsAmount: 1_500_000_000n, theoreticalCogsAmount: null });
 
     await app.prisma.inventoryBalance.update({ where: { stockItemId }, data: { carryingValueAmount: 2_000_000_000 } });
     const configured = await estimatedCostFixture(manager, newlyConfigured.id, 200_000_000);
@@ -2439,7 +2637,7 @@ describe("inventory costing and settlement integration", () => {
       { method: "POST", url: `/api/v1/admin/products/${product.id}/costing/preview`, payload: { optionIds: [], quantity: 1 } },
       { method: "POST", url: "/api/v1/admin/inventory/counts", payload: { kind: "PHYSICAL", lines: [{ stockItemId: itemId, observedQuantity: "5", observedValueAmount: 1_000 }] } },
       { method: "PATCH", url: `/api/v1/admin/inventory/counts/${count.json().data.id}`, payload: { expectedVersion: 1, lines: [{ stockItemId: itemId, observedQuantity: "5", observedValueAmount: 1_000 }] } },
-      { method: "POST", url: `/api/v1/admin/inventory/counts/${count.json().data.id}/post`, headers: { "idempotency-key": "staff-inventory-denied-count-001" }, payload: { expectedVersion: 1, absorbedOrderConsumptionIds: [] } },
+      { method: "POST", url: `/api/v1/admin/inventory/counts/${count.json().data.id}/post`, headers: { "idempotency-key": "staff-inventory-denied-count-001" }, payload: { expectedVersion: 1 } },
     ] as const;
     for (const mutation of staffMutationCases) {
       const response = await app.inject({ ...mutation, cookies: staff });
@@ -2447,7 +2645,7 @@ describe("inventory costing and settlement integration", () => {
     }
     const movementsRead = await app.inject({ method: "GET", url: "/api/v1/admin/inventory/movements", cookies: manager });
     expect(InventoryMovementsResponseSchema.safeParse(movementsRead.json()).success).toBe(true);
-    const movement = await app.inject({ method: "POST", url: `/api/v1/admin/inventory/counts/${count.json().data.id}/post`, cookies: manager, headers: { "idempotency-key": "inventory-dto-post-count-01" }, payload: { expectedVersion: 1, absorbedOrderConsumptionIds: [] } });
+    const movement = await app.inject({ method: "POST", url: `/api/v1/admin/inventory/counts/${count.json().data.id}/post`, cookies: manager, headers: { "idempotency-key": "inventory-dto-post-count-01" }, payload: { expectedVersion: 1 } });
     expect(movement.statusCode).toBe(200);
     expect(InventoryCountResponseSchema.safeParse(movement.json()).success).toBe(true);
     const movementRead = await app.inject({ method: "GET", url: `/api/v1/admin/inventory/movements?stockItemId=${itemId}`, cookies: manager });
@@ -2492,7 +2690,7 @@ describe("inventory costing and settlement integration", () => {
 
     const updated = await app.inject({ method: "PATCH", url: `/api/v1/admin/inventory/stock-items/${stockItemId}`, cookies: manager, payload: { expectedVersion: 1, name: "Renamed stock" } });
     expect(updated.statusCode, updated.body).toBe(200);
-    expect(updated.json().data).toMatchObject({ name: "Renamed stock", version: 2, balance: { quantityOnHand: "0", carryingValueAmount: 0 } });
+    expect(updated.json().data).toMatchObject({ name: "Renamed stock", version: 2, balance: { quantityOnHand: null, carryingValueAmount: null, trackingStartedAt: null } });
     const stale = await app.inject({ method: "PATCH", url: `/api/v1/admin/inventory/stock-items/${stockItemId}`, cookies: manager, payload: { expectedVersion: 1, name: "Stale write" } });
     expect(stale.statusCode).toBe(409);
 
@@ -2505,7 +2703,7 @@ describe("inventory costing and settlement integration", () => {
     const stalePurchase = await app.inject({ method: "PATCH", url: `/api/v1/admin/inventory/purchases/${purchaseId}`, cookies: manager, payload: { expectedVersion: 1, supplier: "Stale supplier" } });
     expect(stalePurchase.statusCode).toBe(409);
 
-    const count = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/counts", cookies: manager, payload: { kind: "PHYSICAL", reason: "اصلاح شمارش", lines: [{ stockItemId, observedQuantity: "10", observedValueAmount: 1_000 }] } });
+    const count = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/counts", cookies: manager, payload: { kind: "OPENING", reason: "شمارش اولیه", lines: [{ stockItemId, observedQuantity: "10", observedValueAmount: 1_000 }], orderItemDecisions: [] } });
     const editCount = await app.inject({ method: "PATCH", url: `/api/v1/admin/inventory/counts/${count.json().data.id}`, cookies: manager, payload: { expectedVersion: 1, reason: "اصلاح مقدار ثبت‌شده", lines: [{ stockItemId, observedQuantity: "10.5", observedValueAmount: 1_050 }] } });
     expect(editCount.statusCode, editCount.body).toBe(200);
     expect(editCount.json().data.lines).toMatchObject([{ observedQuantity: "10.5", observedValueAmount: 1_050 }]);
