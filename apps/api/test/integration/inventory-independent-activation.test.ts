@@ -76,6 +76,132 @@ async function receipt(manager: Record<string, string>, stockItemId: string, qua
 }
 
 describe("independent ingredient activation and component inventory", () => {
+  it("excludes pre-epoch open orders from count review without deducting their later settlements", async () => {
+    const manager = await login("DEVELOPER");
+    const staff = await login("STAFF");
+    const beans = await stock(manager, "Pre-epoch open orders");
+    const configured = await product();
+    await recipe(manager, configured.id, [{ stockItemId: beans.id, quantity: "10" }]);
+    const incomplete = await order(staff, (await product()).id, randomUUID());
+    const oldOrder = await order(staff, configured.id, randomUUID());
+    const partial = await settle(staff, oldOrder, randomUUID(), 3_000);
+    await app.prisma.order.updateMany({ where: { id: { in: [incomplete.id, oldOrder.id] } }, data: { createdAt: new Date(Date.now() - 86_400_000) } });
+    await activate(manager);
+
+    const candidates = await app.inject({ method: "GET", url: `/api/v1/admin/inventory/count-candidates?stockItemIds=${beans.id}`, cookies: manager });
+    expect(candidates.statusCode, candidates.body).toBe(200);
+    expect(candidates.json().data).toEqual({ candidates: [], preEpochOpenOrderCount: 2 });
+    await count(manager, { stockItemId: beans.id, observedQuantity: "100", observedValueAmount: 10_000 });
+    await settle(staff, incomplete, randomUUID());
+    await settle(staff, partial, randomUUID(), 7_000);
+    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: beans.id } })).quantityOnHand.toString()).toBe("100");
+    expect(await app.prisma.inventoryMovement.count({ where: { stockItemId: beans.id, kind: "ORDER_CONSUMPTION" } })).toBe(0);
+
+    await order(staff, (await product()).id, randomUUID());
+    const blockedCandidates = await app.inject({ method: "GET", url: `/api/v1/admin/inventory/count-candidates?stockItemIds=${beans.id}`, cookies: manager });
+    expect(blockedCandidates.statusCode, blockedCandidates.body).toBe(409);
+    const blockedCount = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/counts", cookies: manager, payload: { kind: "PHYSICAL", lines: [{ stockItemId: beans.id, observedQuantity: "100", observedValueAmount: 10_000 }], orderItemDecisions: [] } });
+    expect(blockedCount.statusCode, blockedCount.body).toBe(409);
+  }, 20_000);
+
+  it("marks retained counts and movements as legacy without hiding current history", async () => {
+    const manager = await login("DEVELOPER");
+    const beans = await stock(manager, "History epoch beans");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(Date.now() - 3_600_000));
+      await count(manager, { stockItemId: beans.id, observedQuantity: "10", observedValueAmount: 1_000 });
+    } finally { vi.useRealTimers(); }
+    await app.prisma.legacyInventoryBalance.create({ data: { stockItemId: beans.id, quantityOnHand: "10", carryingValueAmount: 1_000, capturedAt: new Date(Date.now() - 10_000) } });
+    await app.prisma.inventoryBalance.update({ where: { stockItemId: beans.id }, data: { trackingStartedAt: null, quantityOnHand: 0, carryingValueAmount: 0 } });
+    await count(manager, { stockItemId: beans.id, observedQuantity: "7", observedValueAmount: 700 });
+    const counts = await app.inject({ method: "GET", url: "/api/v1/admin/inventory/counts", cookies: manager });
+    const movements = await app.inject({ method: "GET", url: `/api/v1/admin/inventory/movements?stockItemId=${beans.id}`, cookies: manager });
+    expect(counts.statusCode, counts.body).toBe(200); expect(movements.statusCode, movements.body).toBe(200);
+    expect(counts.json().data.counts.map((row: { isLegacy: boolean }) => row.isLegacy).sort()).toEqual([false, true]);
+    expect(movements.json().data.movements.map((row: { isLegacy: boolean }) => row.isLegacy).sort()).toEqual([false, true]);
+  });
+
+  it("requires a count measured before the archived baseline to be reviewed again", async () => {
+    const manager = await login("DEVELOPER");
+    const beans = await stock(manager, "Pre-reset draft beans");
+    const lines = [{ stockItemId: beans.id, observedQuantity: "12", observedValueAmount: 1_200 }];
+    const draft = await app.inject({ method: "POST", url: "/api/v1/admin/inventory/counts", cookies: manager, payload: { kind: "OPENING", lines, orderItemDecisions: [] } });
+    expect(draft.statusCode, draft.body).toBe(201);
+    await app.prisma.inventoryCount.update({ where: { id: draft.json().data.id }, data: { measuredAt: new Date(Date.now() - 60_000) } });
+    await app.prisma.legacyInventoryBalance.create({ data: { stockItemId: beans.id, quantityOnHand: "20", carryingValueAmount: 2_000, capturedAt: new Date(Date.now() - 30_000) } });
+    const post = (version: number) => app.inject({ method: "POST", url: `/api/v1/admin/inventory/counts/${draft.json().data.id}/post`, cookies: manager, headers: { "idempotency-key": randomUUID() }, payload: { expectedVersion: version } });
+    const rejected = await post(1);
+    expect(rejected.statusCode, rejected.body).toBe(409);
+    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: beans.id } })).trackingStartedAt).toBeNull();
+    const reviewed = await app.inject({ method: "PATCH", url: `/api/v1/admin/inventory/counts/${draft.json().data.id}`, cookies: manager, payload: { expectedVersion: 1, lines, orderItemDecisions: [] } });
+    expect(reviewed.statusCode, reviewed.body).toBe(200);
+    const accepted = await post(2);
+    expect(accepted.statusCode, accepted.body).toBe(200);
+  });
+
+  it("does not present a legacy physical count as a current verification after tracking is reset", async () => {
+    const manager = await login("DEVELOPER");
+    const beans = await stock(manager, "Legacy verification beans");
+    await activate(manager);
+    await count(manager, { stockItemId: beans.id, observedQuantity: "100", observedValueAmount: 10_000 });
+    await app.prisma.inventoryBalance.update({ where: { stockItemId: beans.id }, data: { trackingStartedAt: null, quantityOnHand: 0, carryingValueAmount: 0 } });
+    const response = await app.inject({ method: "GET", url: "/api/v1/admin/inventory/stock-items", cookies: manager });
+    expect(response.statusCode, response.body).toBe(200);
+    const row = response.json().data.stockItems.find((item: { id: string }) => item.id === beans.id);
+    expect(row).toMatchObject({ lastVerifiedCountAt: null, balance: { trackingStartedAt: null, quantityOnHand: null, carryingValueAmount: null } });
+    await count(manager, { stockItemId: beans.id, observedQuantity: "75", observedValueAmount: 7_500 });
+    const after = await app.inject({ method: "GET", url: "/api/v1/admin/inventory/stock-items", cookies: manager });
+    const current = after.json().data.stockItems.find((item: { id: string }) => item.id === beans.id);
+    expect(current.lastVerifiedCountAt).toBe(current.balance.trackingStartedAt);
+    expect(await app.prisma.inventoryMovement.count({ where: { stockItemId: beans.id, kind: "OPENING_COUNT" } })).toBe(2);
+  });
+
+  it("allows only one concurrent opening count for an uninitialized ingredient", async () => {
+    const manager = await login("DEVELOPER");
+    const beans = await stock(manager, "Concurrent opening beans");
+    await activate(manager);
+    const createDraft = () => app.inject({ method: "POST", url: "/api/v1/admin/inventory/counts", cookies: manager, payload: { kind: "OPENING", lines: [{ stockItemId: beans.id, observedQuantity: "10", observedValueAmount: 1_000 }], orderItemDecisions: [] } });
+    const first = await createDraft(); const second = await createDraft();
+    expect(first.statusCode, first.body).toBe(201); expect(second.statusCode, second.body).toBe(201);
+    const post = (id: string) => app.inject({ method: "POST", url: `/api/v1/admin/inventory/counts/${id}/post`, cookies: manager, headers: { "idempotency-key": randomUUID() }, payload: { expectedVersion: 1 } });
+    const outcomes = await Promise.all([post(first.json().data.id), post(second.json().data.id)]);
+    expect(outcomes.map((result) => result.statusCode).sort()).toEqual([200, 409]);
+    expect(await app.prisma.inventoryMovement.count({ where: { stockItemId: beans.id, kind: "OPENING_COUNT" } })).toBe(1);
+    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: beans.id } })).quantityOnHand.toString()).toBe("10");
+  });
+
+  it("does not present combined legacy and current sales as a single gross margin", async () => {
+    const manager = await login("DEVELOPER");
+    const staff = await login("STAFF");
+    const beans = await stock(manager, "Mixed epoch reporting beans");
+    await activate(manager);
+    await count(manager, { stockItemId: beans.id, observedQuantity: "100", observedValueAmount: 10_000 });
+    const productRow = await product();
+    await recipe(manager, productRow.id, [{ stockItemId: beans.id, quantity: "10" }]);
+
+    const legacyOrder = await order(staff, productRow.id, `mixed-epoch-legacy-${randomUUID()}`);
+    await settle(staff, legacyOrder, `mixed-epoch-legacy-payment-${randomUUID()}`);
+    await app.prisma.orderConsumption.updateMany({ where: { orderId: legacyOrder.id }, data: { isLegacy: true } });
+    const currentOrder = await order(staff, productRow.id, `mixed-epoch-current-${randomUUID()}`);
+    await settle(staff, currentOrder, `mixed-epoch-current-payment-${randomUUID()}`);
+
+    const date = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tehran", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+    const report = await app.inject({ method: "GET", url: `/api/v1/admin/reports/gross-profit?fromDate=${date}&toDate=${date}`, cookies: manager });
+    expect(report.statusCode, report.body).toBe(200);
+    expect(report.json().data.inventoryCoverage).toMatchObject({ mixedLegacyAndCurrentCosts: true, legacyOrderItemCount: 1 });
+    expect(report.json().data.totals).toMatchObject({ netSalesAmount: 20_000, theoreticalCogsAmount: null, grossProfitAmount: null, grossMarginPercent: null });
+    expect(report.json().data.products[0]).toMatchObject({ netSalesAmount: 20_000, theoreticalCogsAmount: null, grossProfitAmount: null, grossMarginPercent: null });
+    expect(report.json().data.daily[0]).toMatchObject({ netSalesAmount: 20_000, theoreticalCogsAmount: null, grossProfitAmount: null, grossMarginPercent: null });
+    const yesterday = new Date(Date.now() - 86_400_000);
+    await app.prisma.orderConsumption.updateMany({ where: { orderId: legacyOrder.id }, data: { recognizedAt: yesterday } });
+    const oldDate = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tehran", year: "numeric", month: "2-digit", day: "2-digit" }).format(yesterday);
+    const multiDay = await app.inject({ method: "GET", url: `/api/v1/admin/reports/gross-profit?fromDate=${oldDate}&toDate=${date}`, cookies: manager });
+    expect(multiDay.statusCode, multiDay.body).toBe(200);
+    expect(multiDay.json().data.daily.find((day: { date: string }) => day.date === oldDate)).toMatchObject({ netSalesAmount: 10_000, grossProfitAmount: null, grossMarginPercent: null });
+    expect(multiDay.json().data.daily.find((day: { date: string }) => day.date === date)).toMatchObject({ netSalesAmount: 10_000, grossProfitAmount: 9_000, grossMarginPercent: "90.00" });
+  }, 15_000);
+
   it("creates unknown balances and activates one ingredient with its own opening count, including an explicit zero", async () => {
     const manager = await login("DEVELOPER");
     const beans = await stock(manager, "Independent beans");
