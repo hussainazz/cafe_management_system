@@ -1044,6 +1044,7 @@ export const StockItemSchema = z.object({
   archivedAt: z.iso.datetime().nullable(),
   version: InventoryVersionSchema,
   conversions: z.array(StockUnitConversionInputSchema.extend({ id: z.uuid() })),
+  lastVerifiedCountAt: z.iso.datetime().nullable().default(null),
   balance: InventoryBalanceSchema,
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
@@ -1095,6 +1096,7 @@ export const PurchaseLineSchema = PurchaseLineInputSchema.extend({
   id: z.uuid(),
   baseQuantityPerPack: InventoryNonNegativeDecimalSchema,
   baseQuantityReceived: InventoryNonNegativeDecimalSchema,
+  inventoryOutcome: z.enum(["APPLIED", "UNTRACKED", "INCLUDED_IN_COUNT"]).nullable(),
 });
 
 export const PurchaseSchema = z.object({
@@ -1392,27 +1394,31 @@ export const InventoryCountLineInputSchema = z.object({
   observedValueAmount: InventoryMoneySchema,
 }).strict();
 
+const InventoryCountOrderItemDecisionInputSchema = z.object({ orderItemId: z.uuid(), stockItemId: z.uuid(), includedInCount: z.boolean() }).strict();
 export const CreateInventoryCountRequestSchema = z.object({
-  kind: z.literal("PHYSICAL"),
+  kind: z.enum(["OPENING", "PHYSICAL"]),
   reason: z.string().trim().min(1).max(500).optional(),
   lines: z.array(InventoryCountLineInputSchema).min(1).max(500),
+  orderItemDecisions: z.array(InventoryCountOrderItemDecisionInputSchema).max(500).default([]),
 }).strict().superRefine((input, context) => {
   const ids = input.lines.map((line) => line.stockItemId);
   if (new Set(ids).size !== ids.length) context.addIssue({ code: "custom", path: ["lines"], message: "A stock item can appear only once in a count." });
+  if (new Set(input.orderItemDecisions.map((entry) => `${entry.orderItemId}:${entry.stockItemId}`)).size !== input.orderItemDecisions.length) context.addIssue({ code: "custom", path: ["orderItemDecisions"], message: "An order item and stock item can appear only once in a count." });
 });
 
 export const UpdateInventoryCountRequestSchema = z.object({
   expectedVersion: InventoryVersionSchema,
   reason: z.string().trim().min(1).max(500).optional(),
   lines: z.array(InventoryCountLineInputSchema).min(1).max(500),
+  orderItemDecisions: z.array(InventoryCountOrderItemDecisionInputSchema).max(500).default([]),
 }).strict().superRefine((input, context) => {
   const ids = input.lines.map((line) => line.stockItemId);
   if (new Set(ids).size !== ids.length) context.addIssue({ code: "custom", path: ["lines"], message: "A stock item can appear only once in a count." });
+  if (new Set(input.orderItemDecisions.map((entry) => `${entry.orderItemId}:${entry.stockItemId}`)).size !== input.orderItemDecisions.length) context.addIssue({ code: "custom", path: ["orderItemDecisions"], message: "An order item and stock item can appear only once in a count." });
 });
 
 export const PostInventoryCountRequestSchema = z.object({
   expectedVersion: InventoryVersionSchema,
-  absorbedOrderConsumptionIds: z.array(z.uuid()).max(500),
 }).strict();
 
 export const InventoryCountSchema = z.object({
@@ -1422,7 +1428,19 @@ export const InventoryCountSchema = z.object({
   version: InventoryVersionSchema,
   reason: z.string().nullable(),
   createdAt: z.iso.datetime(),
+  measuredAt: z.iso.datetime().optional(),
   postedAt: z.iso.datetime().nullable(),
+  absorbedOrderItems: z.array(z.object({
+    orderItemId: z.uuid(), stockItemId: z.uuid(), orderNumber: z.string().optional(), productName: z.string().optional(), quantity: InventoryNonNegativeDecimalSchema.optional(),
+  }).strict()).default([]),
+  orderItemDecisions: z.array(z.object({
+    orderItemId: z.uuid(), stockItemId: z.uuid(), includedInCount: z.boolean(),
+    orderNumber: z.string().optional(), productName: z.string().optional(), quantity: InventoryNonNegativeDecimalSchema.optional(),
+  }).strict()).default([]),
+  reconciledComponents: z.array(z.object({
+    orderItemId: z.uuid(), stockItemId: z.uuid(), productName: z.string(), orderNumber: z.string(),
+    quantity: InventoryNonNegativeDecimalSchema, reconciledAt: z.iso.datetime().nullable(),
+  }).strict()).default([]),
   lines: z.array(InventoryCountLineInputSchema.extend({
     expectedQuantity: InventoryNonNegativeDecimalSchema.nullable(),
     differenceQuantity: z.string().nullable(),
@@ -1463,6 +1481,7 @@ export const InventoryMovementSchema = z.object({
   valueDeltaAmount: z.number().int(),
   purchaseLineId: z.uuid().nullable(),
   orderConsumptionId: z.uuid().nullable(),
+  orderConsumptionComponentId: z.uuid().nullable().optional(),
   inventoryCountLineId: z.uuid().nullable(),
   compensatesMovementId: z.uuid().nullable(),
   occurredAt: z.iso.datetime(),
@@ -1492,6 +1511,27 @@ export const PendingConsumptionSchema = z.object({
   knownCogsAmount: InventoryAggregateMoneySchema,
   isCostComplete: z.boolean(),
   missingStockItemIds: z.array(z.uuid()),
+  isLegacy: z.boolean().default(false),
+  components: z.array(z.object({
+    id: z.uuid(), orderItemId: z.uuid(), stockItemId: z.uuid(), stockItemName: z.string(), baseUnit: InventoryUnitSchema,
+    productName: z.string(), requiredQuantity: InventoryNonNegativeDecimalSchema,
+    deductedQuantity: InventoryNonNegativeDecimalSchema, outstandingQuantity: InventoryNonNegativeDecimalSchema,
+    effectiveAt: z.iso.datetime(), processedAt: z.iso.datetime().nullable(), trackingEligible: z.boolean(),
+    status: z.enum(["POSTED", "PRE_TRACKING", "PENDING_SHORTAGE", "PARTIALLY_POSTED", "RECONCILED", "CANCELLED", "REUSED_PRIOR_CYCLE"]),
+  })).default([]),
+});
+
+export const InventoryCountCandidatesQuerySchema = z.object({
+  stockItemIds: z.string().min(36).max(3699).transform((value) => value.split(",")).pipe(z.array(z.uuid()).min(1).max(100)),
+}).strict();
+export const InventoryCountCandidateSchema = z.object({
+  orderItemId: z.uuid(), orderId: z.uuid(), orderNumber: z.string(), stockItemId: z.uuid(),
+  productName: z.string(), quantity: z.number().int().positive(), requiredQuantity: InventoryNonNegativeDecimalSchema,
+  orderCreatedAt: z.iso.datetime(), paymentStatus: z.enum(["UNPAID", "PARTIALLY_PAID", "PAID"]),
+  alreadyAbsorbed: z.boolean(),
+});
+export const InventoryCountCandidatesResponseSchema = z.object({
+  data: z.object({ candidates: z.array(InventoryCountCandidateSchema) }), meta: z.object({ requestId: z.string() }),
 });
 
 export const PendingConsumptionsResponseSchema = z.object({
@@ -1719,6 +1759,13 @@ export const GrossProfitProductSchema = z.object({
   grossMarginPercent: z.string().nullable(),
   completeOrderItemCount: z.number().int().nonnegative(),
   incompleteOrderItemCount: z.number().int().nonnegative(),
+  costBasis: z.object({
+    actual: z.object({ netSalesAmount: InventoryAggregateMoneySchema, orderItemCount: z.number().int().nonnegative() }),
+    estimated: z.object({ netSalesAmount: InventoryAggregateMoneySchema, orderItemCount: z.number().int().nonnegative() }),
+    mixed: z.object({ netSalesAmount: InventoryAggregateMoneySchema, orderItemCount: z.number().int().nonnegative() }),
+    incomplete: z.object({ netSalesAmount: InventoryAggregateMoneySchema, orderItemCount: z.number().int().nonnegative() }),
+    legacy: z.object({ netSalesAmount: InventoryAggregateMoneySchema, orderItemCount: z.number().int().nonnegative() }),
+  }),
 });
 
 export const CatalogPriceDimensionSchema = z.enum([
@@ -1959,6 +2006,27 @@ export const GrossProfitReportResponseSchema = z.object({
       incompleteOrderItemCount: z.number().int().nonnegative(),
     })).optional(),
     products: z.array(GrossProfitProductSchema),
+    costBasis: z.object({
+      actual: z.object({ netSalesAmount: InventoryAggregateMoneySchema, orderItemCount: z.number().int().nonnegative() }),
+      estimated: z.object({ netSalesAmount: InventoryAggregateMoneySchema, orderItemCount: z.number().int().nonnegative() }),
+      mixed: z.object({ netSalesAmount: InventoryAggregateMoneySchema, orderItemCount: z.number().int().nonnegative() }),
+      incomplete: z.object({ netSalesAmount: InventoryAggregateMoneySchema, orderItemCount: z.number().int().nonnegative() }),
+      legacy: z.object({ netSalesAmount: InventoryAggregateMoneySchema, orderItemCount: z.number().int().nonnegative() }),
+    }),
+    inventoryCoverage: z.object({
+      trackingEpochStartedAt: z.iso.datetime().nullable(),
+      periodStartsAfterTrackingEpoch: z.boolean(),
+      trackedStockItemCount: z.number().int().nonnegative(),
+      untrackedStockItemCount: z.number().int().nonnegative(),
+      totalActiveStockItemCount: z.number().int().nonnegative(),
+      trackingCompletionPercent: z.string().regex(/^\d+(?:\.\d{2})?$/).nullable(),
+      legacyConsumptionCount: z.number().int().nonnegative(),
+      legacyPendingConsumptionCount: z.number().int().nonnegative(),
+      legacyOrderItemCount: z.number().int().nonnegative(),
+      preTrackingComponentCount: z.number().int().nonnegative(),
+      trackedComponentCount: z.number().int().nonnegative(),
+      outstandingComponentCount: z.number().int().nonnegative(),
+    }),
     costCoverage: z.object({
       totalEligibleNetSalesAmount: InventoryAggregateMoneySchema,
       completeCostRevenueAmount: InventoryAggregateMoneySchema,
