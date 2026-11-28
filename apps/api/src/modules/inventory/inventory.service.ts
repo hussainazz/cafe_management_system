@@ -157,6 +157,7 @@ export async function lockOrderCostingSnapshotDependencies(tx: Prisma.Transactio
 }
 function dtoStock(row: any) {
   const balance = row.balance;
+  const lastCountAt: Date | undefined = row.countLines?.[0]?.count?.measuredAt;
   const unitCost = balance?.trackingStartedAt && balance.quantityOnHand.gt(0)
     ? decimal(balance.carryingValueAmount).div(balance.quantityOnHand)
     : balance?.trackingStartedAt ? decimal(0) : null;
@@ -167,7 +168,7 @@ function dtoStock(row: any) {
     id: row.id, name: row.archivedName ?? row.name, category: row.category, baseUnit: row.baseUnit,
     isPackagingMaterial: row.isPackagingMaterial, isActive: row.isActive, archivedAt: row.archivedAt?.toISOString() ?? null, version: row.version,
     referencePurchase,
-    lastVerifiedCountAt: row.countLines?.[0]?.count?.measuredAt?.toISOString() ?? null,
+    lastVerifiedCountAt: balance?.trackingStartedAt && lastCountAt && lastCountAt >= balance.trackingStartedAt ? lastCountAt.toISOString() : null,
     conversions: row.conversions.map((conversion: any) => ({ id: conversion.id, label: conversion.label, baseQuantityPerPack: dstr(conversion.baseQuantityPerPack), isActive: conversion.isActive })),
     lowStockThreshold: row.lowStockThreshold == null ? null : row.lowStockThreshold.toFixed(6),
     balance: { quantityOnHand: balance?.trackingStartedAt ? dstr(balance.quantityOnHand) : null, carryingValueAmount: balance?.trackingStartedAt ? balance.carryingValueAmount : null, movingAverageCostPerBaseUnit: unitCost?.toFixed(6) ?? null, trackingStartedAt: balance?.trackingStartedAt?.toISOString() ?? null },
@@ -1113,7 +1114,7 @@ export async function archiveRecipe(prisma: PrismaClient, actor: AuthenticatedUs
 }
 
 type CountOrderItemDecision = { orderItemId: string; stockItemId: string; includedInCount: boolean };
-function countDto(row: any) {
+function countDto(row: any, isLegacy = false) {
   const decisions = Array.isArray(row.orderItemDecisions) ? row.orderItemDecisions.map((item: any) => ({ orderItemId: item.orderItemId, stockItemId: item.stockItemId, includedInCount: item.includedInCount === true, ...(typeof item.orderNumber === "string" ? { orderNumber: item.orderNumber } : {}), ...(typeof item.productName === "string" ? { productName: item.productName } : {}), ...(typeof item.quantity === "string" ? { quantity: item.quantity } : {}) })) : [];
   const legacyAbsorbed = Array.isArray(row.absorbedOrderItems) ? row.absorbedOrderItems.map((item: any) => ({ orderItemId: item.orderItemId, stockItemId: item.stockItemId, ...(typeof item.orderNumber === "string" ? { orderNumber: item.orderNumber } : {}), ...(typeof item.productName === "string" ? { productName: item.productName } : {}), ...(typeof item.quantity === "string" ? { quantity: item.quantity } : {}) })) : [];
   const reconciledComponents = Array.isArray(row.reconciledComponents) ? row.reconciledComponents.map((component: any) => ({
@@ -1124,7 +1125,7 @@ function countDto(row: any) {
     quantity: dstr(component.countAbsorbedQuantity),
     reconciledAt: component.reconciledAt?.toISOString() ?? null,
   })) : [];
-  return { id: row.id, kind: row.kind, status: row.status, version: row.version, reason: row.reason ?? null, createdAt: row.createdAt.toISOString(), measuredAt: (row.measuredAt ?? row.createdAt).toISOString(), postedAt: row.postedAt?.toISOString() ?? null, absorbedOrderItems: decisions.length ? decisions.filter((item: any) => item.includedInCount).map(({ includedInCount: _includedInCount, ...item }: any) => item) : legacyAbsorbed, orderItemDecisions: decisions, reconciledComponents, lines: row.lines.map((line: any) => ({ stockItemId: line.stockItemId, observedQuantity: dstr(line.observedQuantity), observedValueAmount: line.observedValueAmount, expectedQuantity: line.expectedQuantity === null ? null : dstr(line.expectedQuantity), differenceQuantity: line.differenceQuantity === null ? null : dstr(line.differenceQuantity), expectedValueAmount: line.expectedValueAmount, differenceValueAmount: line.differenceValueAmount })) };
+  return { id: row.id, kind: row.kind, status: row.status, version: row.version, isLegacy, reason: row.reason ?? null, createdAt: row.createdAt.toISOString(), measuredAt: (row.measuredAt ?? row.createdAt).toISOString(), postedAt: row.postedAt?.toISOString() ?? null, absorbedOrderItems: decisions.length ? decisions.filter((item: any) => item.includedInCount).map(({ includedInCount: _includedInCount, ...item }: any) => item) : legacyAbsorbed, orderItemDecisions: decisions, reconciledComponents, lines: row.lines.map((line: any) => ({ stockItemId: line.stockItemId, observedQuantity: dstr(line.observedQuantity), observedValueAmount: line.observedValueAmount, expectedQuantity: line.expectedQuantity === null ? null : dstr(line.expectedQuantity), differenceQuantity: line.differenceQuantity === null ? null : dstr(line.differenceQuantity), expectedValueAmount: line.expectedValueAmount, differenceValueAmount: line.differenceValueAmount })) };
 }
 const countListInclude = {
   lines: { orderBy: { stockItemId: "asc" as const } },
@@ -1136,8 +1137,9 @@ const countListInclude = {
 async function validateCountOrderItemDecisions(tx: Tx, stockItemIds: string[], requested: CountOrderItemDecision[]) {
   const stockIds = new Set(stockItemIds);
   if (requested.some((item) => !stockIds.has(item.stockItemId))) fail(422, ErrorCodes.BUSINESS_RULE_VIOLATION, "Every reviewed order item must use an ingredient included in this count.");
+  const epoch = await inventoryActivation(tx);
   const openItems = await tx.orderItem.findMany({
-    where: { order: { state: "OPEN", paymentStatus: { in: ["UNPAID", "PARTIALLY_PAID"] } } },
+    where: { order: { state: "OPEN", paymentStatus: { in: ["UNPAID", "PARTIALLY_PAID"] }, ...(epoch ? { createdAt: { gte: epoch } } : {}) } },
     take: 2001,
     orderBy: [{ orderId: "asc" }, { displayOrder: "asc" }, { id: "asc" }],
     select: { id: true, quantity: true, productNameSnapshot: true, costingSnapshot: { select: { snapshot: true } }, order: { select: { id: true, orderNumber: true, createdAt: true, paymentStatus: true } } },
@@ -1179,8 +1181,10 @@ export async function listInventoryCountCandidates(prisma: PrismaClient, stockIt
   const stocks = await prisma.stockItem.findMany({ where: { id: { in: uniqueStockIds }, isActive: true, archivedAt: null }, select: { id: true } });
   if (stocks.length !== uniqueStockIds.length) fail(404, ErrorCodes.NOT_FOUND, "An active stock item was not found.");
   const stockIdSet = new Set(uniqueStockIds);
+  const epoch = await inventoryActivation(prisma);
+  const preEpochOpenOrderCount = epoch ? await prisma.order.count({ where: { state: "OPEN", paymentStatus: { in: ["UNPAID", "PARTIALLY_PAID"] }, createdAt: { lt: epoch } } }) : 0;
   const openItems = await prisma.orderItem.findMany({
-    where: { order: { state: "OPEN", paymentStatus: { in: ["UNPAID", "PARTIALLY_PAID"] } } },
+    where: { order: { state: "OPEN", paymentStatus: { in: ["UNPAID", "PARTIALLY_PAID"] }, ...(epoch ? { createdAt: { gte: epoch } } : {}) } },
     take: 2001,
     orderBy: [{ orderId: "asc" }, { displayOrder: "asc" }, { id: "asc" }],
     select: { id: true, quantity: true, productNameSnapshot: true, costingSnapshot: { select: { snapshot: true } }, order: { select: { id: true, orderNumber: true, createdAt: true, paymentStatus: true } } },
@@ -1205,7 +1209,7 @@ export async function listInventoryCountCandidates(prisma: PrismaClient, stockIt
       candidates.push({ orderItemId: item.id, orderId: item.order.id, orderNumber: item.order.orderNumber, stockItemId, productName: item.productNameSnapshot, quantity: item.quantity, requiredQuantity: dstr(requirement), orderCreatedAt: item.order.createdAt.toISOString(), paymentStatus: item.order.paymentStatus, alreadyAbsorbed: false });
     }
   }
-  return candidates;
+  return { candidates, preEpochOpenOrderCount };
 }
 export async function listCounts(prisma: PrismaClient, query: InventoryCountListQuery) {
   const cursor = decodePageCursor(query.cursor);
@@ -1218,7 +1222,13 @@ export async function listCounts(prisma: PrismaClient, query: InventoryCountList
   };
   const rows = await prisma.inventoryCount.findMany({ where, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: query.limit + 1, include: countListInclude });
   const hasMore = rows.length > query.limit; const page = rows.slice(0, query.limit);
-  return { counts: page.map(countDto), page: { limit: query.limit, nextCursor: hasMore ? encodePageCursor({ id: page[page.length - 1]!.id, recordedAt: page[page.length - 1]!.createdAt }) : null, hasMore } };
+  const stockIds = [...new Set(page.flatMap((count) => count.lines.map((line) => line.stockItemId)))];
+  const archived = stockIds.length ? await prisma.legacyInventoryBalance.findMany({ where: { stockItemId: { in: stockIds } }, select: { stockItemId: true, capturedAt: true } }) : [];
+  const legacyBoundaries = new Map(archived.map((row) => [row.stockItemId, row.capturedAt]));
+  return { counts: page.map((count) => countDto(count, count.lines.some((line) => {
+    const capturedAt = legacyBoundaries.get(line.stockItemId);
+    return !!capturedAt && count.measuredAt <= capturedAt;
+  }))), page: { limit: query.limit, nextCursor: hasMore ? encodePageCursor({ id: page[page.length - 1]!.id, recordedAt: page[page.length - 1]!.createdAt }) : null, hasMore } };
 }
 export async function createCount(prisma: PrismaClient, actor: AuthenticatedUser, input: CountInput, requestId: string) {
   return prisma.$transaction(async (tx) => {
@@ -2253,7 +2263,7 @@ export async function postPurchase(prisma: PrismaClient, actor: AuthenticatedUse
   }
 }
 
-function movementDto(row: any) { return { id: row.id, stockItemId: row.stockItemId, orderNumber: row.orderConsumption?.order?.orderNumber ?? null, kind: row.kind, quantityDelta: dstr(row.quantityDelta), valueDeltaAmount: row.valueDeltaAmount, purchaseLineId: row.purchaseLineId, orderConsumptionId: row.orderConsumptionId, orderConsumptionComponentId: row.orderConsumptionComponentId ?? null, inventoryCountLineId: row.inventoryCountLineId, compensatesMovementId: row.compensatesMovementId, occurredAt: row.occurredAt.toISOString(), recordedAt: row.recordedAt.toISOString() }; }
+function movementDto(row: any, isLegacy = false) { return { id: row.id, stockItemId: row.stockItemId, isLegacy, orderNumber: row.orderConsumption?.order?.orderNumber ?? null, kind: row.kind, quantityDelta: dstr(row.quantityDelta), valueDeltaAmount: row.valueDeltaAmount, purchaseLineId: row.purchaseLineId, orderConsumptionId: row.orderConsumptionId, orderConsumptionComponentId: row.orderConsumptionComponentId ?? null, inventoryCountLineId: row.inventoryCountLineId, compensatesMovementId: row.compensatesMovementId, occurredAt: row.occurredAt.toISOString(), recordedAt: row.recordedAt.toISOString() }; }
 function decodePageCursor(value: string | undefined): { id: string; at: Date } | null {
   if (!value) return null;
   try { const parsed = JSON.parse(Buffer.from(value, "base64url").toString("utf8")) as { id?: string; at?: string }; const at = new Date(parsed.at ?? ""); if (!parsed.id || Number.isNaN(at.getTime())) throw new Error("invalid cursor"); return { id: parsed.id, at }; }
@@ -2272,7 +2282,10 @@ export async function listInventoryMovements(prisma: PrismaClient, query: Moveme
   };
   const rows = await prisma.inventoryMovement.findMany({ where, orderBy: [{ recordedAt: "desc" }, { id: "desc" }], take: query.limit + 1, include: { orderConsumption: { select: { order: { select: { orderNumber: true } } } } } });
   const hasMore = rows.length > query.limit; const page = rows.slice(0, query.limit);
-  return { movements: page.map(movementDto), page: { limit: query.limit, nextCursor: hasMore ? encodePageCursor(page[page.length - 1]!) : null, hasMore } };
+  const stockIds = [...new Set(page.map((row) => row.stockItemId))];
+  const archived = stockIds.length ? await prisma.legacyInventoryBalance.findMany({ where: { stockItemId: { in: stockIds } }, select: { stockItemId: true, capturedAt: true } }) : [];
+  const legacyBoundaries = new Map(archived.map((row) => [row.stockItemId, row.capturedAt]));
+  return { movements: page.map((row) => { const capturedAt = legacyBoundaries.get(row.stockItemId); return movementDto(row, !!capturedAt && row.recordedAt <= capturedAt); }), page: { limit: query.limit, nextCursor: hasMore ? encodePageCursor(page[page.length - 1]!) : null, hasMore } };
 }
 export async function listPendingConsumptions(prisma: PrismaClient, query: PendingQuery) {
   const cursor = decodePageCursor(query.cursor);
@@ -2339,6 +2352,11 @@ export async function postInventoryCount(prisma: PrismaClient, actor: Authentica
       if (count.status !== InventoryCountStatus.DRAFT) fail(409, ErrorCodes.INVALID_STATE, "The inventory count is already posted.");
       if (count.version !== input.expectedVersion) stale("The inventory count has changed.", count.version);
       await lock(tx, count.lines.map((line) => `inventory:${line.stockItemId}`));
+      const predatesInventoryReset = await tx.legacyInventoryBalance.findFirst({
+        where: { stockItemId: { in: count.lines.map((line) => line.stockItemId) }, capturedAt: { gte: count.measuredAt } },
+        select: { stockItemId: true },
+      });
+      if (predatesInventoryReset) fail(409, ErrorCodes.INVALID_STATE, "This count was measured before the inventory reset. Recount and save the draft again.");
       const storedDecisions = Array.isArray(count.orderItemDecisions) ? count.orderItemDecisions as unknown as CountOrderItemDecision[] : [];
       const verifiedDecisions = await validateCountOrderItemDecisions(tx, count.lines.map((line) => line.stockItemId), storedDecisions);
       const storedByKey = new Map(storedDecisions.map((entry: any) => [`${entry.orderItemId}:${entry.stockItemId}`, entry]));
