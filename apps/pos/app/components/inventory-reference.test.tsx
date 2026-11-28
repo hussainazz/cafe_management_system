@@ -24,6 +24,7 @@ const item = {
   archivedAt: null,
   conversions: [],
   referencePurchase: null,
+  lastVerifiedCountAt: "2026-11-02T00:00:00Z",
   balance: {
     trackingStartedAt: "2026-11-01",
     quantityOnHand: "12.125001",
@@ -81,13 +82,22 @@ it("paginates the overview and resets its page when filtering", () => {
   expect(screen.getByRole("button", { name: "قبلی" }).hasAttribute("disabled")).toBe(true);
 });
 it("loads only the selected item's movements and exposes its optional warning setting", async () => {
-  render(<InventoryStockDetail item={item} onEdit={vi.fn()} />);
+    render(<InventoryStockDetail item={item} onEdit={vi.fn()} onInitialize={vi.fn()} />);
   expect(screen.getByText("حد هشدار مدیر")).toBeTruthy();
   await waitFor(() =>
     expect(api.readInventoryMovements).toHaveBeenCalledWith({ stockItemId: "beans", limit: "6" }),
   );
   fireEvent.click(screen.getByRole("button", { name: "گردش موجودی" }));
   await screen.findByText("گردشی برای این کالا ثبت نشده است.");
+});
+it("labels a pre-activation count as historical while current stock remains unknown", () => {
+  const untrackedWithHistory = {
+    ...item,
+    balance: { ...item.balance, trackingStartedAt: null, quantityOnHand: null, carryingValueAmount: null },
+  };
+  render(<InventoryStockDetail item={untrackedWithHistory} onEdit={vi.fn()} onInitialize={vi.fn()} />);
+  expect(screen.getByText("موجودی فیزیکی این ماده هنوز ثبت نشده است؛ تا آن زمان آن را صفر یا موجود در نظر نمی‌گیریم.")).toBeTruthy();
+  expect(screen.getByText("آخرین شمارش پیش از شروع پیگیری فعلی")).toBeTruthy();
 });
 it("leaves a gap for missing daily costs and provides keyboard day selection", () => {
   render(
