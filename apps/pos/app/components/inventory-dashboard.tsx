@@ -113,12 +113,12 @@ export function InventoryOverview({
           tone={empty.length ? "warning" : undefined}
         />
         <InventoryMetric
-          label="در انتظار کسر موجودی"
+          label="مصرف‌های نیازمند پیگیری"
           value={pendingCount}
           detail={
             pendingHasMore
-              ? "فهرست بارگذاری‌شده همه‌ی سفارش‌های در انتظار را شامل نمی‌شود"
-              : "سفارش‌هایی که هنوز از انبار کسر نشده‌اند"
+              ? "فهرست بارگذاری‌شده همه‌ی موارد را شامل نمی‌شود"
+              : "شامل کسری مواد و مصرف‌های قدیمیِ غیرقابل‌تلاش مجدد"
           }
           tone={pending.length ? "warning" : undefined}
         />
@@ -197,18 +197,24 @@ export function InventoryStockAlerts({
   onNavigate: (view: "stock" | "purchases" | "history" | "recipes") => void;
 }) {
   const active = items.filter((item) => item.isActive && !item.archivedAt);
-  const attention = active.filter(item => emptyInventoryItem(item) || lowInventoryItem(item) || !item.balance.trackingStartedAt);
+  const attention = active.filter(item => emptyInventoryItem(item) || lowInventoryItem(item));
+  const uninitialized = active.filter((item) => !item.balance.trackingStartedAt);
+  const componentShortages = pending.flatMap((entry) => entry.components
+    .filter((component) => component.status === "PENDING_SHORTAGE" || component.status === "PARTIALLY_POSTED")
+    .filter((component) => !/^0(?:\.0+)?$/.test(component.outstandingQuantity))
+    .map((component) => ({ ...component, orderNumber: entry.orderNumber })));
+  const legacyCount = pending.filter((entry) => entry.isLegacy).length;
   const pendingCount = `${pendingHasMore ? "دست‌کم " : ""}${inventoryNumber(pending.length)}`;
   return (
     <section className="inventory-stock-alerts" aria-labelledby="inventory-stock-alerts-title">
       <header>
         <h3 id="inventory-stock-alerts-title"><AlertIcon /> هشدارهای موجودی</h3>
-        <p>حد هشدار اختیاری مدیر، موجودی صفر و مقادیر ثبت‌نشده.</p>
+        <p>کمبودها فقط برای مواد شمارش‌شده محاسبه می‌شوند؛ مقدار ثبت‌نشده جداگانه پیگیری می‌شود.</p>
       </header>
       {active.length === 0 ? (
         <div className="inventory-empty">
           <strong>هنوز کالایی در انبار ثبت نشده است</strong>
-          <p>ابتدا کالا و موجودی آغازین آن را ثبت کنید.</p>
+          <p>ابتدا ماده را تعریف کنید؛ شمارش اولیه را پس از مشاهده‌ی مقدار واقعی ثبت کنید.</p>
           <button className="primary-button" type="button" onClick={() => onNavigate("stock")}>
             افزودن کالای انبار
           </button>
@@ -220,17 +226,25 @@ export function InventoryStockAlerts({
               <li key={item.id}>
                 <strong>{item.name}</strong>
                 <span className="inventory-status inventory-status--warning">
-                  {emptyInventoryItem(item) ? "موجودی صفر" : lowInventoryItem(item) ? "کمبود موجودی" : "مقدار آغازین ثبت نشده"}
+                  {emptyInventoryItem(item) ? "موجودی صفر" : "کمبود موجودی"}
                 </span>
               </li>
             ))}
           </ul>
-          {attention.length > 6 && <p className="inventory-result-count">نمایش ۶ مورد از {inventoryNumber(attention.length)} قلم نیازمند رسیدگی</p>}
-          {attention.length === 0 && <p className="inventory-empty">هیچ قلمی در حد هشدار، با موجودی صفر یا مقدار آغازین ثبت‌نشده وجود ندارد.</p>}
+          {attention.length > 6 && <p className="inventory-result-count">نمایش ۶ مورد از {inventoryNumber(attention.length)} قلم با موجودی پایین یا صفر</p>}
+          {attention.length === 0 && <p className="inventory-empty">هیچ ماده‌ی شمارش‌شده‌ای در حد هشدار یا با موجودی صفر نیست.</p>}
+          {uninitialized.length > 0 && <p className="inventory-note">{inventoryNumber(uninitialized.length)} ماده هنوز شمارش اولیه ندارد؛ این مواد موجودی صفر محسوب نمی‌شوند. <button className="text-button" type="button" onClick={() => onNavigate("stock")}>مشاهده و شمارش مواد</button></p>}
           <button className="secondary-button" type="button" onClick={() => onNavigate("stock")}>بررسی اقلام موجودی</button>
         </>
       )}
-      {pending.length > 0 && <p className="inventory-note">{pendingCount} سفارش در انتظار کسر موجودی است.{" "}<button className="text-button" type="button" onClick={() => onNavigate("history")}>بررسی سفارش‌ها</button></p>}
+      {componentShortages.length > 0 && <div className="inventory-stock-shortages">
+        <h4>کسری به تفکیک ماده</h4>
+        <ul className="inventory-attention-list">{componentShortages.slice(0, 6).map((component) => <li key={component.id}><strong>{component.stockItemName}<small className="inventory-cell-note">سفارش #{component.orderNumber} · {component.productName}</small></strong><span className="inventory-status inventory-status--warning"><bdi>{inventoryQuantity(component.outstandingQuantity)}</bdi> {inventoryUnitLabels[component.baseUnit]}</span></li>)}</ul>
+        {componentShortages.length > 6 && <p className="inventory-result-count">نمایش ۶ مورد از {inventoryNumber(componentShortages.length)} کسری ماده</p>}
+        <button className="text-button" type="button" onClick={() => onNavigate("history")}>بررسی جزئیات مصرف</button>
+      </div>}
+      {legacyCount > 0 && <p className="inventory-note">{inventoryNumber(legacyCount)} مصرف قدیمی فقط برای گزارش نگهداری شده و دوباره از موجودی کسر نمی‌شود. <button className="text-button" type="button" onClick={() => onNavigate("history")}>مشاهده‌ی سابقه</button></p>}
+      {pendingHasMore && <p className="inventory-result-count">{pendingCount} مورد تازه‌تر بارگذاری شده است. <button className="text-button" type="button" onClick={() => onNavigate("history")}>برای دیدن کسری‌های قدیمی‌تر، صفحه‌های بعد را باز کنید.</button></p>}
     </section>
   );
 }
