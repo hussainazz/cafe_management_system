@@ -5,7 +5,7 @@ import { env } from "../../config/env.js";
 import { ApplicationError, ErrorCodes } from "../../errors/application-error.js";
 import type { AuthenticatedUser } from "../auth/auth.service.js";
 import { requireRole } from "../auth/permissions.js";
-import { planSettlementInTransaction, postSettlementInTransaction } from "../orders/orders.service.js";
+import { lockInventoryCountReviewShared, planSettlementInTransaction, postSettlementInTransaction } from "../orders/orders.service.js";
 import { claimMessage, intentMessage, resultMessage, signTerminalMessage, terminalFingerprint, verifyTerminalMessage } from "./terminal-signatures.js";
 
 const unresolved = ["PENDING", "UNKNOWN"] as const;
@@ -143,6 +143,7 @@ export async function reportTerminalResult(prisma: PrismaClient, body: TerminalR
 export async function reconcileTerminalAttempt(prisma: PrismaClient, actor: AuthenticatedUser, id: string, input: TerminalReconcile, requestId: string) {
   requireRole(actor, ["STAFF", "CASHIER", "MANAGER", "DEVELOPER"]);
   return prisma.$transaction(async tx => {
+    await lockInventoryCountReviewShared(tx);
     const attempt = await lockedAttempt(tx, id);
     if (!unresolved.includes(attempt.status as "PENDING" | "UNKNOWN")) {
       if (attempt.status === input.decision) return dto(attempt);
