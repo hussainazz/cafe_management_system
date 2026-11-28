@@ -91,6 +91,12 @@ enum PurchaseStatus {
   POSTED
 }
 
+enum PurchaseInventoryOutcome {
+  APPLIED
+  UNTRACKED
+  INCLUDED_IN_COUNT
+}
+
 enum InventoryCountKind {
   OPENING
   PHYSICAL
@@ -120,9 +126,20 @@ enum CostingRuleAction {
 enum OrderConsumptionStatus {
   PENDING
   POSTED
+  PARTIALLY_POSTED
   RECONCILED
   CANCELLED
   UNTRACKED
+}
+
+enum OrderConsumptionComponentStatus {
+  POSTED
+  PRE_TRACKING
+  PENDING_SHORTAGE
+  PARTIALLY_POSTED
+  RECONCILED
+  REUSED_PRIOR_CYCLE
+  CANCELLED
 }
 
 enum CatalogPriceDimension {
@@ -653,6 +670,8 @@ model OrderItem {
   settlementAllocations SettlementAllocation[]
   costingSnapshot       OrderItemCostingSnapshot?
   consumptionItems      OrderConsumptionItem[]
+  consumptionComponents OrderConsumptionComponent[]
+  countAbsorptions      InventoryCountOrderItemAbsorption[]
   packagingAssignments  OrderItemPackagingAssignment[] @relation("PackagingAssignmentContainer")
   assignedPackaging     OrderItemPackagingAssignment[] @relation("PackagingAssignmentProduct")
 
@@ -844,6 +863,7 @@ model CafeSettings {
   settlementReversalReasonRequired Boolean @default(false)
   packagingPriceAmount     Int      @default(20000)
   inventoryActivatedAt     DateTime?
+  inventoryTrackingEpochStartedAt DateTime?
   updatedById              String?
   updatedAt                DateTime @updatedAt
 
@@ -887,6 +907,7 @@ model StockItem {
   conversions       StockUnitConversion[]
   referencePurchaseConversion StockUnitConversion? @relation("StockItemReferencePurchase", fields: [referencePurchaseConversionId], references: [id], onDelete: Restrict)
   balance           InventoryBalance?
+  legacyBalance     LegacyInventoryBalance?
   purchaseLines     PurchaseLine[]
   recipeComponents  RecipeComponent[]               @relation("StockRecipeComponents")
   purchasedCostings ProductCostingConfiguration[]   @relation("PurchasedStockItem")
@@ -894,6 +915,8 @@ model StockItem {
   combinationRules  ProductCombinationCostingRule[] @relation("CombinationRuleStockItem")
   countLines        InventoryCountLine[]
   movements         InventoryMovement[]
+  consumptionComponents OrderConsumptionComponent[]
+  countAbsorptions InventoryCountOrderItemAbsorption[]
 
   @@index([isActive, category, name])
   @@map("stock_items")
@@ -929,6 +952,18 @@ model InventoryBalance {
   @@map("inventory_balances")
 }
 
+model LegacyInventoryBalance {
+  stockItemId               String   @id
+  quantityOnHand            Decimal  @db.Decimal(20, 6)
+  carryingValueAmount       Int
+  previousTrackingStartedAt DateTime?
+  capturedAt                DateTime @default(now())
+
+  stockItem StockItem @relation(fields: [stockItemId], references: [id], onDelete: Restrict)
+
+  @@map("legacy_inventory_balances")
+}
+
 model Purchase {
   id          String         @id @default(uuid())
   status      PurchaseStatus @default(DRAFT)
@@ -957,6 +992,7 @@ model PurchaseLine {
   baseQuantityPerPack  Decimal  @db.Decimal(20, 6)
   baseQuantityReceived Decimal  @db.Decimal(20, 6)
   directCostAmount     Int
+  inventoryOutcome     PurchaseInventoryOutcome?
   createdAt            DateTime @default(now())
 
   purchase   Purchase             @relation(fields: [purchaseId], references: [id])
@@ -1144,14 +1180,19 @@ model InventoryCount {
   status      InventoryCountStatus @default(DRAFT)
   version     Int                  @default(1)
   reason      String?              @db.VarChar(500)
+  absorbedOrderItems Json           @default("[]")
+  orderItemDecisions Json            @default("[]")
   createdById String
   postedAt    DateTime?
+  measuredAt  DateTime             @default(now())
   createdAt   DateTime             @default(now())
   updatedAt   DateTime             @updatedAt
 
   createdBy              User                         @relation("InventoryCountCreatedBy", fields: [createdById], references: [id])
   lines                  InventoryCountLine[]
   reconciledConsumptions InventoryCountPendingOrder[]
+  reconciledComponents OrderConsumptionComponent[] @relation("ComponentCountReconciliation")
+  orderItemAbsorptions InventoryCountOrderItemAbsorption[]
 
   @@index([status, createdAt, id])
   @@map("inventory_counts")
@@ -1198,6 +1239,7 @@ model InventoryMovement {
   valueDeltaAmount      Int
   purchaseLineId        String?
   orderConsumptionId    String?
+  orderConsumptionComponentId String?
   inventoryCountLineId  String?               @unique
   compensatesMovementId String?               @unique
   createdById           String
@@ -1207,6 +1249,7 @@ model InventoryMovement {
   stockItem          StockItem           @relation(fields: [stockItemId], references: [id])
   purchaseLine       PurchaseLine?       @relation(fields: [purchaseLineId], references: [id], onDelete: Restrict)
   orderConsumption   OrderConsumption?   @relation(fields: [orderConsumptionId], references: [id], onDelete: Restrict)
+  orderConsumptionComponent OrderConsumptionComponent? @relation(fields: [orderConsumptionComponentId], references: [id], onDelete: Restrict)
   inventoryCountLine InventoryCountLine? @relation(fields: [inventoryCountLineId], references: [id], onDelete: Restrict)
   compensates        InventoryMovement?  @relation("InventoryMovementCompensation", fields: [compensatesMovementId], references: [id], onDelete: Restrict)
   compensatedBy      InventoryMovement?  @relation("InventoryMovementCompensation")
@@ -1214,6 +1257,7 @@ model InventoryMovement {
 
   @@index([stockItemId, recordedAt, id])
   @@index([orderConsumptionId, kind])
+  @@index([orderConsumptionComponentId])
   @@index([purchaseLineId])
   @@map("inventory_movements")
 }
@@ -1238,6 +1282,8 @@ model OrderConsumption {
   cycleNumber           Int
   paymentSettlementId   String?
   status                OrderConsumptionStatus @default(PENDING)
+  inventoryEpochStartedAt DateTime?
+  isLegacy              Boolean                @default(false)
   recognizedById        String
   recognizedAt          DateTime
   theoreticalCogsAmount BigInt?
@@ -1252,6 +1298,7 @@ model OrderConsumption {
   paymentSettlement PaymentSettlement?           @relation(fields: [paymentSettlementId], references: [id])
   recognizedBy      User                         @relation("OrderConsumptionRecognizedBy", fields: [recognizedById], references: [id])
   items             OrderConsumptionItem[]
+  components        OrderConsumptionComponent[]
   movements         InventoryMovement[]
   countLinks        InventoryCountPendingOrder[]
 
@@ -1279,4 +1326,64 @@ model OrderConsumptionItem {
   @@unique([orderConsumptionId, orderItemId])
   @@index([orderItemId])
   @@map("order_consumption_items")
+}
+
+model OrderConsumptionComponent {
+  id                      String                          @id @default(uuid())
+  orderConsumptionId      String
+  orderItemId             String
+  stockItemId             String
+  requiredQuantity        Decimal                         @db.Decimal(20, 6)
+  deductedQuantity        Decimal                         @default(0) @db.Decimal(20, 6)
+  countAbsorbedQuantity   Decimal                         @default(0) @db.Decimal(20, 6)
+  reusedPriorCycleQuantity Decimal                        @default(0) @db.Decimal(20, 6)
+  preTrackingQuantity     Decimal                         @default(0) @db.Decimal(20, 6)
+  outstandingQuantity     Decimal                         @db.Decimal(20, 6)
+  cancelledQuantity       Decimal                         @default(0) @db.Decimal(20, 6)
+  effectiveAt             DateTime
+  processedAt             DateTime?
+  trackingStartedAt       DateTime?
+  inventoryEpochStartedAt DateTime?
+  trackingEligible        Boolean                         @default(false)
+  status                  OrderConsumptionComponentStatus
+  knownCostAmount         BigInt?
+  costBasis               String?
+  costSnapshot            Json
+  reconciledCountId       String?
+  reusedFromComponentId   String?
+  reconciledAt            DateTime?
+  cancelledAt             DateTime?
+  createdAt               DateTime                        @default(now())
+  updatedAt               DateTime                        @updatedAt
+
+  orderConsumption     OrderConsumption     @relation(fields: [orderConsumptionId], references: [id], onDelete: Restrict)
+  orderItem            OrderItem            @relation(fields: [orderItemId], references: [id], onDelete: Restrict)
+  stockItem            StockItem            @relation(fields: [stockItemId], references: [id], onDelete: Restrict)
+  reconciledCount      InventoryCount?      @relation("ComponentCountReconciliation", fields: [reconciledCountId], references: [id], onDelete: Restrict)
+  reusedFrom           OrderConsumptionComponent? @relation("PriorCycleComponentReuse", fields: [reusedFromComponentId], references: [id], onDelete: Restrict)
+  reusedIn             OrderConsumptionComponent[] @relation("PriorCycleComponentReuse")
+  movements            InventoryMovement[]
+
+  @@unique([orderConsumptionId, orderItemId, stockItemId])
+  @@index([stockItemId, status, effectiveAt, id])
+  @@index([orderConsumptionId, status])
+  @@index([orderItemId, stockItemId])
+  @@index([reusedFromComponentId])
+  @@map("order_consumption_components")
+}
+
+model InventoryCountOrderItemAbsorption {
+  countId     String
+  orderItemId String
+  stockItemId String
+  quantity    Decimal  @db.Decimal(20, 6)
+  absorbedAt  DateTime @default(now())
+
+  count     InventoryCount @relation(fields: [countId], references: [id], onDelete: Restrict)
+  orderItem OrderItem      @relation(fields: [orderItemId], references: [id], onDelete: Restrict)
+  stockItem StockItem      @relation(fields: [stockItemId], references: [id], onDelete: Restrict)
+
+  @@id([orderItemId, stockItemId])
+  @@index([countId, absorbedAt])
+  @@map("inventory_count_order_item_absorptions")
 }
