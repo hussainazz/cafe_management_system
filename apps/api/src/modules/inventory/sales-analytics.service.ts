@@ -4,6 +4,7 @@ import { ApplicationError, ErrorCodes } from "../../errors/application-error.js"
 import { tehranReportRange } from "../admin/daily-report.service.js";
 import { activeRevenue, hasCompleteCostSnapshot, loadRecognizedConsumptions, saleOptions, salesVariantKey, recognizedContribution } from "./gross-profit.service.js";
 import { isEligibleSettledOrder, salesChannel } from "./sales-report-eligibility.js";
+import { inventoryActivation } from "./inventory-activation.js";
 
 const MAX_AMOUNT = BigInt(Number.MAX_SAFE_INTEGER);
 const OPENING_HOUR = 8;
@@ -142,6 +143,7 @@ export async function salesAnalyticsReport(prisma: PrismaClient, query: SalesAna
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tehran", calendar: "gregory", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
   if (query.toDate > today) throw new ApplicationError(422, ErrorCodes.BUSINESS_RULE_VIOLATION, "The analytics end date cannot be in the future.");
   const range = tehranReportRange(query);
+  const inventoryEpoch = await inventoryActivation(prisma);
   const interval = query.intervalMinutes as 30 | 60;
   const weekdays = query.daysOfWeek?.length ? new Set(query.daysOfWeek) : null;
   const optionIds = new Set(query.optionIds ?? []);
@@ -193,6 +195,18 @@ export async function salesAnalyticsReport(prisma: PrismaClient, query: SalesAna
   });
 
   const allConsumptions = hasNoPossibleProduct ? [] : await loadRecognizedConsumptions(prisma, range);
+  const matchingConsumptions = allConsumptions.filter((consumption) => {
+    const recognizedClock = clockAt(consumption.recognizedAt, interval);
+    if (weekdays && !weekdays.has(recognizedClock.dayOfWeek)) return false;
+    const channel = consumption.order.inventorySaleChannel ?? consumption.order.channel;
+    return consumption.items.some((item) => matchesItem(item, ((item.costSnapshot as any)?.orderChannel ?? channel) as "TABLE" | "TAKEAWAY", selection));
+  });
+  const hasLegacyCosts = matchingConsumptions.some((row) => row.isLegacy);
+  const hasCurrentCosts = matchingConsumptions.some((row) => !row.isLegacy);
+  const financialInventoryBasis = hasLegacyCosts && hasCurrentCosts ? "CURRENT_EXCLUDING_LEGACY" as const
+    : hasLegacyCosts ? "LEGACY" as const : hasCurrentCosts ? "CURRENT" as const : "NO_SALES" as const;
+  const financialConsumptions = financialInventoryBasis === "CURRENT_EXCLUDING_LEGACY"
+    ? allConsumptions.filter((row) => !row.isLegacy) : allConsumptions;
   const operationalBuckets = new Map<string, DemandAccumulator>();
   const financialBuckets = new Map<string, FinancialAccumulator>();
   const demandSeries = new Map<string, ProductDemandAccumulator>();
@@ -251,7 +265,7 @@ export async function salesAnalyticsReport(prisma: PrismaClient, query: SalesAna
     }
   }
 
-  for (const consumption of allConsumptions as any[]) {
+  for (const consumption of financialConsumptions as any[]) {
     const recognizedClock = clockAt(consumption.recognizedAt, interval);
     if (weekdays && !weekdays.has(recognizedClock.dayOfWeek)) continue;
     const bucket = financialBuckets.get(clockKey(recognizedClock))!;
@@ -466,7 +480,8 @@ export async function salesAnalyticsReport(prisma: PrismaClient, query: SalesAna
   const highestContribution = bestBy(financialRows.filter((row) => row.completeCostRevenueAmount > 0), (row) => BigInt(row.knownContributionAmount), false);
   const highestAov = bestBy(financialRows.filter((row) => row.averageOrderValueAmount !== null), (row) => BigInt(row.averageOrderValueAmount!), false);
   const operatingHoursInRange = reportingRangeDays(query.fromDate, query.toDate, weekdays) * OPERATING_HOURS_PER_DAY;
-  const totalContributionPerOperatingHour = totalFinancial.completeRevenue > 0n && operatingHoursInRange > 0
+  const currentPeriodFullyCovered = financialInventoryBasis !== "CURRENT" || !inventoryEpoch || range.from >= inventoryEpoch;
+  const totalContributionPerOperatingHour = financialInventoryBasis !== "CURRENT_EXCLUDING_LEGACY" && currentPeriodFullyCovered && totalFinancial.completeRevenue > 0n && operatingHoursInRange > 0
     ? checkedAmount(totalFinancial.knownContribution / BigInt(operatingHoursInRange), true)
     : null;
 
@@ -503,6 +518,7 @@ export async function salesAnalyticsReport(prisma: PrismaClient, query: SalesAna
         operatingSchedule: { opensAtHour: OPENING_HOUR as 8, closesAtHour: CLOSING_HOUR as 0, hoursPerDay: OPERATING_HOURS_PER_DAY as 16 },
         operationalTimeLabel: "ORDER_CREATED_OR_ITEM_FIRST_ENTERED" as const,
         financialTimeLabel: "RECOGNIZED_CONSUMPTION" as const,
+        financialInventoryBasis,
         historicalItemEntryFallbackCount: fallbackLines.size,
         itemEntryDefinition: "زمان هر قلم، زمان نخستین ثبت خط سفارش است. تغییر تعداد همان خط زمان نخستین ثبت را نگه می‌دارد؛ برای قلم‌های قدیمیِ بدون این زمان، زمان ثبت سفارش به‌کار می‌رود.",
         categoryDefinition: "CURRENT_CATALOG" as const,
