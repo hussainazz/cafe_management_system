@@ -143,12 +143,13 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
     completeOrderItemCount: number;
     incompleteOrderItemCount: number;
     costBasis: CostBasisTotals;
+    hasLegacy: boolean;
   }>();
-  const daily = new Map<string, { date: string; netSalesAmount: bigint; knownCogsAmount: number; incompleteOrderItemCount: number }>();
+  const daily = new Map<string, { date: string; netSalesAmount: bigint; knownCogsAmount: number; incompleteOrderItemCount: number; hasLegacy: boolean }>();
   // Include quiet days without implying a margin where there were no sales.
   for (let day = Date.parse(`${query.fromDate}T00:00:00Z`); day <= Date.parse(`${query.toDate}T00:00:00Z`); day += 86_400_000) {
     const date = new Date(day).toISOString().slice(0, 10);
-    daily.set(date, { date, netSalesAmount: 0n, knownCogsAmount: 0, incompleteOrderItemCount: 0 });
+    daily.set(date, { date, netSalesAmount: 0n, knownCogsAmount: 0, incompleteOrderItemCount: 0, hasLegacy: false });
   }
   const byChannel = new Map(["TABLE", "TAKEAWAY"].map((channel) => [channel as "TABLE" | "TAKEAWAY", {
     channel: channel as "TABLE" | "TAKEAWAY",
@@ -163,6 +164,7 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
   let untrackedConsumptionCount = 0;
   let legacyConsumptionCount = 0;
   let legacyOrderItemCount = 0;
+  let currentOrderItemCount = 0;
   let preTrackingComponentCount = 0;
   let trackedComponentCount = 0;
   let outstandingComponentCount = 0;
@@ -204,6 +206,7 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
         completeOrderItemCount: 0,
         incompleteOrderItemCount: 0,
         costBasis: emptyCostBasisTotals(),
+        hasLegacy: false,
       };
       const itemRevenue = item.orderItem.settlementAllocations
         .filter((allocation) => allocation.settlement.reversal === null)
@@ -214,7 +217,13 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
       costBasis[basis].orderItemCount += 1;
       product.costBasis[basis].netSalesAmount += itemRevenue;
       product.costBasis[basis].orderItemCount += 1;
-      if (consumption.isLegacy) legacyOrderItemCount += 1;
+      if (consumption.isLegacy) {
+        legacyOrderItemCount += 1;
+        product.hasLegacy = true;
+        day.hasLegacy = true;
+      } else {
+        currentOrderItemCount += 1;
+      }
       product.soldQuantity += item.quantity;
       product.soldWeightGrams += (item.weightGrams ?? 0) * item.quantity;
       product.netSalesAmount += itemRevenue;
@@ -247,7 +256,8 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
   const knownCogsAmount = safeAggregateNumber(products.reduce((sum, product) => sum + product.knownCogsAmount, 0));
   const incompleteOrderItemCount = products.reduce((sum, product) => sum + product.incompleteOrderItemCount, 0);
   const completeOrderItemCount = products.reduce((sum, product) => sum + product.completeOrderItemCount, 0);
-  const theoreticalCogsAmount = incompleteOrderItemCount === 0
+  const mixedLegacyAndCurrentCosts = legacyOrderItemCount > 0 && currentOrderItemCount > 0;
+  const theoreticalCogsAmount = incompleteOrderItemCount === 0 && !mixedLegacyAndCurrentCosts
     ? safeAggregateNumber(products.reduce((sum, product) => sum + product.theoreticalCogsAmount, 0))
     : null;
   const grossProfitAmount = theoreticalCogsAmount === null ? null : signedAmountNumber(recognizedContribution(netSalesRevenue, theoreticalCogsAmount));
@@ -331,7 +341,7 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
         grossMarginPercent: percentage(grossProfitAmount, netSalesAmount),
       },
       daily: [...daily.values()].map((day) => {
-        const cogs = day.incompleteOrderItemCount ? null : safeAggregateNumber(day.knownCogsAmount);
+        const cogs = day.incompleteOrderItemCount || (mixedLegacyAndCurrentCosts && day.hasLegacy) ? null : safeAggregateNumber(day.knownCogsAmount);
         const dayNetSalesAmount = amountNumber(day.netSalesAmount);
         const gross = cogs === null ? null : signedAmountNumber(recognizedContribution(day.netSalesAmount, cogs));
         return { date: day.date, netSalesAmount: dayNetSalesAmount, theoreticalCogsAmount: cogs,
@@ -339,7 +349,7 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
           incompleteOrderItemCount: day.incompleteOrderItemCount };
       }),
       products: products.map((product) => {
-        const complete = product.incompleteOrderItemCount === 0;
+        const complete = product.incompleteOrderItemCount === 0 && !(mixedLegacyAndCurrentCosts && product.hasLegacy);
         const theoretical = complete ? product.theoreticalCogsAmount : null;
         const productNetSalesAmount = amountNumber(product.netSalesAmount);
         const gross = theoretical === null ? null : signedAmountNumber(recognizedContribution(product.netSalesAmount, theoretical));
@@ -375,6 +385,7 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
         legacyConsumptionCount,
         legacyPendingConsumptionCount,
         legacyOrderItemCount,
+        mixedLegacyAndCurrentCosts,
         preTrackingComponentCount,
         trackedComponentCount,
         outstandingComponentCount,
