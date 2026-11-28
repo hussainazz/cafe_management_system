@@ -242,6 +242,14 @@ it("applies Persian order numbers and clears the query when the movement filter 
   await waitFor(() => expect(api.readInventoryMovements).toHaveBeenLastCalledWith({ limit: "20" }));
 });
 
+it("labels movements retained from the old inventory period", async () => {
+  vi.mocked(api.readInventoryStockItems).mockResolvedValue(list([stock], "stockItems") as never);
+  vi.mocked(api.readInventoryMovements).mockResolvedValue(list([{ id: "old-movement", stockItemId: stock.id, isLegacy: true, kind: "OPENING_COUNT", quantityDelta: "10", valueDeltaAmount: 2_000, occurredAt: "2026-11-20T10:00:00.000Z", recordedAt: "2026-11-20T10:00:00.000Z" }], "movements") as never);
+  render(<InventoryWorkspace catalog={catalog} />);
+  fireEvent.click(await screen.findByRole("button", { name: "گردش موجودی" }));
+  expect(await screen.findByText("دوره‌ی قدیم موجودی")).toBeTruthy();
+});
+
 it("pages through older component shortages instead of stopping at the newest pending orders", async () => {
   const pending = (id: string, orderNumber: string) => ({
     id, orderId: `order-${id}`, orderNumber, recognizedAt: "2026-11-27T08:00:00.000Z", knownCogsAmount: 1_000,
@@ -653,6 +661,31 @@ describe("InventoryWorkspace", () => {
     fireEvent.click(screen.getByText("پیش‌نویس و شمارش‌های ثبت‌شده"));
     await waitFor(() => expect(api.readInventoryCounts).toHaveBeenCalledWith(expect.objectContaining({ limit: 20 })));
     expect(await screen.findByText(/کسری سفارش‌های تطبیق‌شده: سفارش #۲۰۵ · لاته · 10/)).toBeTruthy();
+  });
+
+  it("labels legacy count drafts and prevents posting them without review", async () => {
+    vi.mocked(api.readInventoryStockItems).mockResolvedValue(list([stock], "stockItems") as never);
+    vi.mocked(api.readInventoryCounts).mockResolvedValue(list([{
+      id: "old-count", kind: "OPENING", status: "DRAFT", version: 1, isLegacy: true, reason: null,
+      createdAt: "2026-11-20T10:00:00.000Z", measuredAt: "2026-11-20T10:00:00.000Z", postedAt: null,
+      absorbedOrderItems: [], orderItemDecisions: [], reconciledComponents: [],
+      lines: [{ stockItemId: stock.id, observedQuantity: "10", observedValueAmount: 2_000, expectedQuantity: null, differenceQuantity: null, expectedValueAmount: null, differenceValueAmount: null }],
+    }], "counts") as never);
+    render(<InventoryWorkspace catalog={catalog} />);
+    fireEvent.click(await screen.findByRole("button", { name: "شمارش انبار" }));
+    fireEvent.click(await screen.findByText("پیش‌نویس و شمارش‌های ثبت‌شده"));
+    expect(await screen.findByText(/سابقه‌ی دوره‌ی قدیم موجودی/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "ثبت شمارش" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "ویرایش شمارش" })).toBeTruthy();
+  });
+
+  it("warns that older open orders need a later recount even when the candidate list is empty", async () => {
+    vi.mocked(api.readInventoryStockItems).mockResolvedValue(list([stock], "stockItems") as never);
+    vi.mocked(api.readInventoryCountCandidates).mockResolvedValue(ok({ data: { candidates: [], preEpochOpenOrderCount: 2 }, meta: { requestId: "test" } }) as never);
+    render(<InventoryWorkspace catalog={catalog} />);
+    fireEvent.click(await screen.findByRole("button", { name: "شمارش انبار" }));
+    expect((await screen.findByText(/سفارش‌هایی که پیش از شروع دوره‌ی موجودی باز شده‌اند/)).textContent).toContain("اگر پس از شمارش آماده شدند، مواد مصرف‌شده را دوباره شمارش و ثبت کنید.");
+    expect((screen.getByRole("button", { name: "ایجاد پیش‌نویس شمارش" }) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it("explains an incomplete-order review failure, preserves values, and allows retry", async () => {
@@ -1084,6 +1117,26 @@ it("shows gross profit before turnover activation even when stock consumption is
   expect(screen.getAllByText("۹,۸۰۰").length).toBeGreaterThan(0);
   expect(screen.getAllByText("۹۸.۰۰٪").length).toBeGreaterThan(0);
   expect(screen.getByText(/تا فعال‌سازی کسر مواد/)).toBeTruthy();
+});
+
+it("explains why a mixed-epoch gross margin is unavailable", async () => {
+  vi.mocked(api.readGrossProfitReport).mockResolvedValue(ok({
+    data: {
+      costBasis: emptyReportBasis,
+      inventoryCoverage: { ...emptyReportInventoryCoverage, mixedLegacyAndCurrentCosts: true, legacyConsumptionCount: 1, legacyOrderItemCount: 1 },
+      totals: { netSalesAmount: 20000, knownCogsAmount: 2000, theoreticalCogsAmount: null, grossProfitAmount: null, grossMarginPercent: null },
+      products: [{ productId: "product-1", productName: "اسپرسو", channel: "TABLE", soldQuantity: 2, soldWeightGrams: 0, netSalesAmount: 20000, completeCostRevenueAmount: 20000, incompleteCostRevenueAmount: 0, coveragePercent: "100.00", incompleteCostRevenueOfTotalSalesPercent: "0.00", incompleteCostRevenueSharePercent: null, knownCogsAmount: 2000, theoreticalCogsAmount: null, grossProfitAmount: null, grossMarginPercent: null, completeOrderItemCount: 2, incompleteOrderItemCount: 0, costBasis: { ...emptyReportBasis, legacy: { netSalesAmount: 10000, orderItemCount: 1 }, actual: { netSalesAmount: 10000, orderItemCount: 1 } } }],
+      costCoverage: { totalEligibleNetSalesAmount: 20000, completeCostRevenueAmount: 20000, incompleteCostRevenueAmount: 0, coveragePercent: "100.00", incompleteCoveragePercent: "0.00", completeOrderItemCount: 2, incompleteOrderItemCount: 0, channels: [] },
+      pendingConsumptionCount: 0,
+      inventoryConsumption: { amount: null, isEstimate: true, varianceAmount: null, missingValuationCount: 0 },
+    },
+    meta: { requestId: "test", range: { from: "2026-11-10T20:30:00.000Z", to: "2026-11-11T20:30:00.000Z" } },
+  }) as never);
+  render(<InventoryWorkspace catalog={catalog} role="DEVELOPER" />);
+  fireEvent.click(await screen.findByRole("button", { name: "سود ناخالص" }));
+  expect(await screen.findByText(/سود ترکیبی و سود ردیف‌هایی که سابقه‌ی قدیمی دارند محاسبه نمی‌شود/)).toBeTruthy();
+  expect(screen.getByText("شامل بهای دوره‌ی قدیم موجودی")).toBeTruthy();
+  expect(screen.getAllByText("۲۰,۰۰۰").length).toBeGreaterThan(0);
 });
 
 it("opens the current costing setup for a product from its historical priority row", async () => {
