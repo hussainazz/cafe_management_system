@@ -241,7 +241,7 @@ export function InventoryTrend({
       </div>
       {!overview && daily.some((day) => day.incompleteOrderItemCount > 0) && (
         <p className="inventory-note">
-          روزهای با هزینه‌ی ناقص، سود و بهای تمام‌شده ندارند و در نمودار فاصله می‌افتد.
+          روزهایی که سود آن‌ها قابل محاسبه نیست، در نمودار فاصله دارند.
         </p>
       )}
     </div>
@@ -348,8 +348,7 @@ export function InventoryOverviewTrends() {
       )}
       {report?.data.daily?.some((day) => day.incompleteOrderItemCount > 0) && (
         <p className="inventory-overview-gap-note">
-          روزهای با هزینه‌ی ناقص، سود و بهای تمام‌شده ندارند؛ فاصله‌های نمودار نشان‌دهنده‌ی این
-          روزهاست.
+          روزهایی که سود آن‌ها قابل محاسبه نیست، در نمودار فاصله دارند.
         </p>
       )}
     </section>
