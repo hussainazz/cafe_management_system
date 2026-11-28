@@ -12,6 +12,7 @@ import {
   postInventoryCount,
   postInventoryPurchase,
   readInventoryCounts,
+  readInventoryCountCandidates,
   readInventoryMovements,
   readInventoryPurchases,
   readInventoryRecipes,
@@ -26,6 +27,7 @@ import {
   updateInventoryPurchase,
   type ApiResult,
   type InventoryCount,
+  type InventoryCountCandidate,
   type InventoryMovement,
   type InventoryPurchase,
   type InventoryRecipe,
@@ -53,6 +55,7 @@ type View = "overview" | "profit" | "sales" | "analytics" | "pricing-experiments
 type Unit = "GRAM" | "MILLILITER" | "PIECE";
 type StockConversion = { id?: string; label: string; baseQuantityPerPack: string; isActive: boolean };
 type PurchaseLineDraft = { id?: string; stockItemId: string; conversionId: string; purchaseUnitLabel: string; purchaseQuantity: string; directCostAmount: string; snapshotConversionId?: string; snapshotPurchaseUnitLabel?: string; useCurrentConversion?: boolean | undefined };
+type CountOrderItemDecisionDraft = { orderItemId: string; stockItemId: string; includedInCount: boolean | null };
 type DraftGuardProps = { onDirtyChange: (dirty: boolean) => void };
 
 function useInventoryDraftGuard(onDirtyChange: DraftGuardProps["onDirtyChange"], additionalDirty = false) {
@@ -65,7 +68,7 @@ type InventoryConfirm = { title: string; detail: string; summary?: string[]; act
 
 const localDateTime = (source = new Date()) => {
   const date = new Date(source);
-  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 19);
 };
 const tehranDayBoundary = (date: string, endOfDay = false) => new Date(`${date}T${endOfDay ? "23:59:59.999" : "00:00:00.000"}+03:30`).toISOString();
 const resultError = (result: Extract<ApiResult<unknown>, { ok: false }>) => inventoryErrorMessage(result.error);
@@ -112,11 +115,14 @@ export function InventoryWorkspace({ catalog, turnoverEnabled = false, role = "M
   const [view, setView] = useRecoveryState<View>("inventory-view", role === "DEVELOPER" ? "sales" : "purchases");
   const activeView = role !== "DEVELOPER" && analysisInventoryViews.has(view) ? "purchases" : view;
   const [stockSelection, setStockSelection] = useState<string | null>(null);
+  const [initialCountStockItemId, setInitialCountStockItemId] = useState<string | null>(null);
+  const clearInitialCountStockItem = useCallback(() => setInitialCountStockItemId(null), []);
   const [costingProductSelection, setCostingProductSelection] = useState<string | undefined>(undefined);
   const [stockItems, setStockItems] = useState<InventoryStockItem[]>([]);
   const [recipes, setRecipes] = useState<InventoryRecipe[]>([]);
   const [pending, setPending] = useState<PendingInventoryConsumption[]>([]);
-  const [pendingHasMore, setPendingHasMore] = useState(false);
+  const [pendingPage, setPendingPage] = useState({ limit: 50, nextCursor: null as string | null, hasMore: false });
+  const pendingHasMore = pendingPage.hasMore;
   const [inventoryRefreshVersion, setInventoryRefreshVersion] = useState(0);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -134,6 +140,11 @@ export function InventoryWorkspace({ catalog, turnoverEnabled = false, role = "M
     if (next === view) return;
     if (dirtyPanel.current && !window.confirm("تغییرات این بخش ذخیره نشده است. بدون ذخیره از این بخش خارج می‌شوید؟")) return;
     dirtyPanel.current = false; setError(null); setSuccess(false); setView(next);
+  };
+  const startIngredientInitialization = (item: InventoryStockItem) => {
+    setStockSelection(item.id);
+    setInitialCountStockItemId(item.id);
+    navigate("counts");
   };
   useEffect(() => {
     const preventDraftLoss = (event: BeforeUnloadEvent) => { if (dirtyPanel.current) { event.preventDefault(); event.returnValue = ""; } };
@@ -163,7 +174,7 @@ export function InventoryWorkspace({ catalog, turnoverEnabled = false, role = "M
     if (requestId !== latestReload.current) return;
     if (results[0]!.ok) setStockItems(results[0]!.data.data.stockItems);
     if (results[1]!.ok) setRecipes(results[1]!.data.data.recipes);
-    if (results[2]!.ok) { setPending(results[2]!.data.data.consumptions); setPendingHasMore(results[2]!.data.meta?.page?.hasMore ?? false); }
+    if (results[2]!.ok) { setPending(results[2]!.data.data.consumptions); setPendingPage(results[2]!.data.meta?.page ?? { limit: 50, nextCursor: null, hasMore: false }); }
     setInventoryRefreshVersion((current) => current + 1);
     const dependencies: Partial<Record<View, number[]>> = { purchases: [0], overview: [0, 2], stock: [0], recipes: [0, 1], preparations: [0, 1], counts: [0, 2], history: [0, 2] };
     const failures: Partial<Record<View, string>> = {};
@@ -220,8 +231,8 @@ export function InventoryWorkspace({ catalog, turnoverEnabled = false, role = "M
 
   return (
     <section className="inventory-workspace" dir="rtl" aria-busy={loading || busy}>
-      <div className="inventory-workspace-heading"><div><h2><InventoryIcon /> انبار و موجودی</h2></div><button type="button" className="secondary-button inventory-refresh" aria-label="تازه‌سازی انبار" disabled={loading || busy} onClick={() => void reload()}><RefreshIcon /></button><span className={`inventory-status${turnoverEnabled ? " inventory-status--success" : ""}`}>{turnoverEnabled ? "گردش موجودی فعال است" : "گردش موجودی فعال نشده"}</span></div>
-      {!turnoverEnabled && <details className="inventory-turnover-note"><summary>محاسبه‌ی هزینه پیش از فعال‌سازی گردش موجودی</summary><p>ثبت خرید و دستور تهیه در دسترس است{role === "DEVELOPER" ? "؛ گزارش سود ناخالص نیز قابل مشاهده است" : ""}. مواد سفارش‌ها تا فعال‌سازی گردش موجودی از انبار کسر نمی‌شود.</p></details>}
+      <div className="inventory-workspace-heading"><div><h2><InventoryIcon /> انبار و موجودی</h2></div><button type="button" className="secondary-button inventory-refresh" aria-label="تازه‌سازی انبار" disabled={loading || busy} onClick={() => void reload()}><RefreshIcon /></button><span className={`inventory-status${turnoverEnabled ? " inventory-status--success" : ""}`}>{turnoverEnabled ? "کسر مواد سفارش‌ها فعال است" : "کسر مواد سفارش‌ها فعال نشده"}</span></div>
+      {!turnoverEnabled && <details className="inventory-turnover-note"><summary>محاسبه‌ی هزینه پیش از فعال‌سازی کسر مواد</summary><p>ثبت خرید و دستور تهیه در دسترس است{role === "DEVELOPER" ? "؛ گزارش سود ناخالص نیز قابل مشاهده است" : ""}. تا فعال‌سازی کسر مواد سفارش‌ها، مواد سفارش‌ها از انبار کم نمی‌شوند.</p></details>}
       <nav className="inventory-tabs manager-tabs" aria-label={role === "DEVELOPER" ? "گروه‌ها و بخش‌های انبار" : "بخش‌های انبار"}>
         {role === "DEVELOPER" && <div className="inventory-tab-groups" aria-label="گروه‌های انبار">
           <button type="button" disabled={busy || !!confirm} aria-pressed={!analysisInventoryViews.has(activeView)} onClick={() => navigate("purchases")}>مدیریت انبار</button>
@@ -239,19 +250,19 @@ export function InventoryWorkspace({ catalog, turnoverEnabled = false, role = "M
         {activeView === "sales" && <InventorySalesChannelsPanel />}
         {activeView === "analytics" && <InventorySalesAnalytics catalog={catalog} />}
         {activeView === "pricing-experiments" && <InventoryPricingExperiments catalog={catalog} onDirtyChange={markDirty} />}
-        {activeView === "stock" && !readErrors.stock && <StockPanel initialSelectedId={stockSelection} onDirtyChange={markDirty} items={stockItems} pending={pending} pendingHasMore={pendingHasMore} onNavigate={navigate} mutate={mutate} confirm={openConfirm} />}
+        {activeView === "stock" && !readErrors.stock && <StockPanel initialSelectedId={stockSelection} onInitializeStock={startIngredientInitialization} onDirtyChange={markDirty} items={stockItems} pending={pending} pendingHasMore={pendingHasMore} onNavigate={navigate} mutate={mutate} confirm={openConfirm} />}
         {activeView === "purchases" && !readErrors.purchases && <PurchasePanel refreshVersion={inventoryRefreshVersion} onNavigate={navigate} onDirtyChange={markDirty} items={stockItems} mutate={mutate} confirm={openConfirm} keyFor={idempotencyKey} clearKey={clearIdempotencyKey} />}
         {activeView === "preparations" && !readErrors.preparations && <InventoryPreparations activeProductIds={catalog.products.map((product) => product.id)} onOpenStock={() => navigate("stock")} items={stockItems} recipes={recipes} mutate={mutate} onDirtyChange={markDirty} />}
         {activeView === "recipes" && !readErrors.recipes && <ProductOptionRecipePanel canViewCosts={role !== "CASHIER"} onOpenStock={() => navigate("stock")} {...(costingProductSelection ? { initialProductId: costingProductSelection } : {})} onDirtyChange={markDirty} catalog={catalog} items={stockItems} recipes={recipes} mutate={mutate} />}
-        {activeView === "counts" && !readErrors.counts && <CountPanel refreshVersion={inventoryRefreshVersion} onOpenStock={() => navigate("stock")} onDirtyChange={markDirty} items={stockItems} pending={pending} mutate={mutate} confirm={openConfirm} keyFor={idempotencyKey} clearKey={clearIdempotencyKey} />}
-        {activeView === "history" && !readErrors.history && <HistoryPanel pending={pending} items={stockItems} refreshVersion={inventoryRefreshVersion} />}
+        {activeView === "counts" && !readErrors.counts && <CountPanel refreshVersion={inventoryRefreshVersion} initialStockItemId={initialCountStockItemId} onInitialCountStarted={clearInitialCountStockItem} onOpenStock={() => navigate("stock")} onDirtyChange={markDirty} items={stockItems} mutate={mutate} confirm={openConfirm} keyFor={idempotencyKey} clearKey={clearIdempotencyKey} />}
+        {activeView === "history" && !readErrors.history && <HistoryPanel pending={pending} pendingPage={pendingPage} items={stockItems} refreshVersion={inventoryRefreshVersion} />}
       </div>}
       {confirm && <div className="manager-dialog-backdrop" role="presentation"><section className="manager-dialog" role="alertdialog" aria-modal="true" aria-labelledby="inventory-confirm-title" aria-describedby="inventory-confirm-detail" onKeyDown={handleConfirmKeyDown}><h2 id="inventory-confirm-title">{confirm.title}</h2><p id="inventory-confirm-detail">{confirm.detail}</p>{confirm.summary && <ul className="inventory-confirm-summary">{confirm.summary.map((line, index) => <li key={`${line}-${index}`}>{line}</li>)}</ul>}{error && <p className="form-error" role="alert">{error}</p>}<div className="inventory-actions"><button className={confirm.danger ? "danger-button" : undefined} type="button" disabled={busy} onClick={() => { void confirm.run().then((ok) => { if (ok) closeConfirm(); }); }}>{confirm.actionLabel}</button><button ref={confirmCancelRef} className="secondary-button" type="button" disabled={busy} onClick={closeConfirm}>بازگشت</button></div></section></div>}
     </section>
   );
 }
 
-function StockPanel({ initialSelectedId, onDirtyChange, items, pending, pendingHasMore, onNavigate, mutate, confirm }: { initialSelectedId: string | null; items: InventoryStockItem[]; pending: PendingInventoryConsumption[]; pendingHasMore: boolean; onNavigate: (view: InventoryManagementView) => void; mutate: (action: () => Promise<ApiResult<unknown>>) => Promise<boolean>; confirm: (value: InventoryConfirm) => void } & DraftGuardProps) {
+function StockPanel({ initialSelectedId, onInitializeStock, onDirtyChange, items, pending, pendingHasMore, onNavigate, mutate, confirm }: { initialSelectedId: string | null; onInitializeStock: (item: InventoryStockItem) => void; items: InventoryStockItem[]; pending: PendingInventoryConsumption[]; pendingHasMore: boolean; onNavigate: (view: InventoryManagementView) => void; mutate: (action: () => Promise<ApiResult<unknown>>) => Promise<boolean>; confirm: (value: InventoryConfirm) => void } & DraftGuardProps) {
   const [dirty, setDirty] = useInventoryDraftGuard(onDirtyChange);
   const activeItems = items.filter((item) => item.isActive && !item.archivedAt);
   const [search, setSearch] = useState("");
@@ -261,7 +272,10 @@ function StockPanel({ initialSelectedId, onDirtyChange, items, pending, pendingH
   const selected = activeItems.find(item => item.id === selectedId);
   const [threshold, setThreshold] = useState("");
   const [isPackagingMaterial, setIsPackagingMaterial] = useState(false);
-  const shownItems = activeItems.filter((item) => inventorySearchMatches(item.name, search) && (!unit || item.baseUnit === unit) && (!stockStatus || (stockStatus === "low" ? lowInventoryItem(item) : stockStatus === "empty" ? emptyInventoryItem(item) : stockStatus === "untracked" ? !item.balance.trackingStartedAt : !!item.balance.trackingStartedAt && !emptyInventoryItem(item))));
+  const shownItems = activeItems.filter((item) => inventorySearchMatches(item.name, search) && (!unit || item.baseUnit === unit) && (!stockStatus || (stockStatus === "low" ? lowInventoryItem(item) : stockStatus === "empty" ? emptyInventoryItem(item) : stockStatus === "untracked" ? !item.balance.trackingStartedAt : !!item.balance.trackingStartedAt)));
+  const initializedCount = activeItems.filter((item) => !!item.balance.trackingStartedAt).length;
+  const nextUninitializedItem = activeItems.find((item) => !item.balance.trackingStartedAt);
+  const initializationPercent = activeItems.length ? initializedCount * 100 / activeItems.length : 0;
   const nameInputRef = useRef<HTMLInputElement>(null);
   const [editing, setEditing] = useState<InventoryStockItem | null>(null);
   const [name, setName] = useState("");
@@ -270,12 +284,8 @@ function StockPanel({ initialSelectedId, onDirtyChange, items, pending, pendingH
   const [packageUnit, setPackageUnit] = useState("کیلوگرم");
   const [packageQuantity, setPackageQuantity] = useState("");
   const [packagePrice, setPackagePrice] = useState("");
-  const [openingMethod, setOpeningMethod] = useState<"PACKAGE_COUNT" | "TOTAL_QUANTITY">("PACKAGE_COUNT");
-  const [openingPackages, setOpeningPackages] = useState("0");
-  const [openingLoose, setOpeningLoose] = useState("0");
-  const [openingTotal, setOpeningTotal] = useState("0");
   const [localError, setLocalError] = useState<string | null>(null);
-  const reset = () => { setDirty(false); setSelectedId(null); setThreshold(""); setIsPackagingMaterial(false); setEditing(null); setName(""); setBaseUnit("GRAM"); setConversions([{ label: "کیلوگرم", baseQuantityPerPack: "1000", isActive: true }]); setPackageUnit("کیلوگرم"); setPackageQuantity(""); setPackagePrice(""); setOpeningMethod("PACKAGE_COUNT"); setOpeningPackages("0"); setOpeningLoose("0"); setOpeningTotal("0"); setLocalError(null); };
+  const reset = () => { setDirty(false); setSelectedId(null); setThreshold(""); setIsPackagingMaterial(false); setEditing(null); setName(""); setBaseUnit("GRAM"); setConversions([{ label: "کیلوگرم", baseQuantityPerPack: "1000", isActive: true }]); setPackageUnit("کیلوگرم"); setPackageQuantity(""); setPackagePrice(""); setLocalError(null); };
   const startEdit = (item: InventoryStockItem) => {
     if (dirty && !window.confirm("تغییرات کالا ذخیره نشده است. ویرایش کالای دیگری را شروع می‌کنید؟")) return;
     const itemConversions = item.conversions.map((conversion) => ({ id: conversion.id, label: conversion.label, baseQuantityPerPack: conversion.baseQuantityPerPack, isActive: conversion.isActive }));
@@ -283,7 +293,7 @@ function StockPanel({ initialSelectedId, onDirtyChange, items, pending, pendingH
     setSelectedId(null); setThreshold(item.lowStockThreshold ?? ""); setIsPackagingMaterial(item.isPackagingMaterial); setEditing(item); setName(item.name); setBaseUnit(item.baseUnit); setConversions(itemConversions);
     setPackageUnit(item.referencePurchase?.conversionLabel ?? (itemConversions.find((conversion) => conversion.isActive && conversion.label !== item.baseUnit)?.label ?? item.baseUnit));
     setPackageQuantity(item.referencePurchase?.packageQuantity ?? ""); setPackagePrice(item.referencePurchase ? String(item.referencePurchase.priceAmount) : "");
-    setOpeningMethod(item.balance.trackingStartedAt ? "TOTAL_QUANTITY" : "PACKAGE_COUNT"); setOpeningTotal(item.balance.quantityOnHand ?? "0"); setOpeningPackages("0"); setOpeningLoose("0"); setLocalError(null);
+    setLocalError(null);
   };
   const packageFactor = packageUnit === baseUnit ? "1" : conversions.find((conversion) => conversion.label === packageUnit)?.baseQuantityPerPack;
   const packageBaseMicros = packageFactor ? stockQuantityFromPackage(packageQuantity, packageFactor) : null;
@@ -293,36 +303,9 @@ function StockPanel({ initialSelectedId, onDirtyChange, items, pending, pendingH
     : null;
   const packageOptions = [{ value: baseUnit, label: unitLabels[baseUnit] }, ...conversions.map((conversion) => ({ value: conversion.label, label: `${conversion.label}${conversion.isActive ? "" : " · غیرفعال"}` }))]
     .filter((option, index, all) => all.findIndex((candidate) => candidate.value === option.value) === index);
-  const openingQuantityMicros = openingMethod === "PACKAGE_COUNT"
-    ? (() => { const count = /^\d+$/.test(openingPackages) ? BigInt(openingPackages) : null; const loose = inventoryMicros(openingLoose); if (count === null || count > BigInt(Number.MAX_SAFE_INTEGER) || loose === null) return null; if (packageBaseMicros === null) return count === BigInt(0) ? loose : null; const total = count * packageBaseMicros + loose; return total < MAX_STOCK_QUANTITY_MICROS ? total : null; })()
-    : inventoryMicros(openingTotal);
-  const openingValueAmount = openingQuantityMicros !== null && packageBaseMicros !== null && packageBaseMicros > BigInt(0) && packagePriceNumber !== null
-    ? (() => { const amount = (openingQuantityMicros * BigInt(packagePriceNumber) + packageBaseMicros / BigInt(2)) / packageBaseMicros; return amount <= BigInt(2_147_483_647) ? Number(amount) : null; })()
-    : null;
   const packageUnitCostMicros = packageBaseMicros !== null && packageBaseMicros > BigInt(0) && packagePriceNumber !== null
     ? inventoryRatioMicros(BigInt(packagePriceNumber) * INVENTORY_SCALE * INVENTORY_SCALE, packageBaseMicros)
     : null;
-  const switchOpeningMethod = (nextMethod: "PACKAGE_COUNT" | "TOTAL_QUANTITY") => {
-    if (nextMethod === openingMethod) return;
-    if (nextMethod === "TOTAL_QUANTITY") {
-      if (openingQuantityMicros !== null) setOpeningTotal(inventoryFromMicros(openingQuantityMicros));
-    } else {
-      const total = inventoryMicros(openingTotal);
-      if (total !== null && packageBaseMicros !== null && packageBaseMicros > BigInt(0)) {
-        const packageCount = total / packageBaseMicros;
-        if (packageCount <= BigInt(Number.MAX_SAFE_INTEGER)) {
-          setOpeningPackages(packageCount.toString());
-          setOpeningLoose(inventoryFromMicros(total % packageBaseMicros));
-        } else {
-          setOpeningPackages("0");
-          setOpeningLoose(inventoryFromMicros(total));
-        }
-      } else if (total !== null) {
-        setOpeningPackages("0"); setOpeningLoose(inventoryFromMicros(total));
-      }
-    }
-    setOpeningMethod(nextMethod);
-  };
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     const packs = conversions.filter((entry) => entry.label.trim() || entry.baseQuantityPerPack.trim());
@@ -337,21 +320,15 @@ function StockPanel({ initialSelectedId, onDirtyChange, items, pending, pendingH
     const unitIsValid = packageUnit === baseUnit || conversions.some((conversion) => conversion.label === packageUnit && conversion.isActive);
     const shouldSaveReferencePurchase = !!packageQuantity.trim() || !!packagePrice.trim() || !!editing?.referencePurchase || !editing;
     if (shouldSaveReferencePurchase && (!unitIsValid || purchaseQuantity === null || purchaseQuantity <= BigInt(0) || purchasePrice === null || !Number.isSafeInteger(purchasePrice) || purchasePrice > 2_147_483_647 || packageBaseMicros === null)) { setLocalError("اندازه، واحد و قیمت بسته‌ی خرید را کامل و معتبر وارد کنید."); return; }
-    if ((!editing || !editing.balance.trackingStartedAt) && openingQuantityMicros === null) { setLocalError("موجودی اولیه را با مقدار معتبر و حداکثر شش رقم اعشار وارد کنید."); return; }
-    if ((!editing || !editing.balance.trackingStartedAt) && openingQuantityMicros !== null && openingQuantityMicros > BigInt(0) && openingValueAmount === null) { setLocalError("برای ارزش‌گذاری موجودی، قیمت بسته‌ی خرید را کامل کنید."); return; }
-    if (openingMethod === "PACKAGE_COUNT" && (!/^\d+$/.test(openingPackages) || !Number.isSafeInteger(Number(openingPackages)))) { setLocalError("تعداد بسته‌های کامل باید یک عدد صحیح معتبر باشد."); return; }
     const referencePurchase = shouldSaveReferencePurchase
       ? { conversionLabel: packageUnit, packageQuantity, priceAmount: purchasePrice! }
       : undefined;
-    const openingStock = openingMethod === "PACKAGE_COUNT"
-      ? { method: "PACKAGE_COUNT" as const, packageCount: Number(openingPackages), looseQuantity: openingLoose }
-      : { method: "TOTAL_QUANTITY" as const, totalQuantity: openingTotal };
-    const body = { lowStockThreshold: threshold.trim() || null, isPackagingMaterial, name: name.trim(), category: editing?.category ?? "مواد اولیه", baseUnit, ...(referencePurchase === undefined ? {} : { referencePurchase }), ...(!editing || !editing.balance.trackingStartedAt ? { openingStock } : {}), conversions: packs.map((entry) => ({ ...(entry.id ? { id: entry.id } : {}), label: entry.label.trim(), baseQuantityPerPack: entry.baseQuantityPerPack, isActive: entry.isActive })) };
+    const body = { lowStockThreshold: threshold.trim() || null, isPackagingMaterial, name: name.trim(), category: editing?.category ?? "مواد اولیه", baseUnit, ...(referencePurchase === undefined ? {} : { referencePurchase }), conversions: packs.map((entry) => ({ ...(entry.id ? { id: entry.id } : {}), label: entry.label.trim(), baseQuantityPerPack: entry.baseQuantityPerPack, isActive: entry.isActive })) };
     const ok = await mutate(() => saveInventoryStockItem(editing?.id ?? null, { ...body, ...(editing ? { expectedVersion: editing.version } : {}) }));
     if (ok) reset();
   };
   return <div className="manager-grid inventory-stock-layout">
-    {selected ? <InventoryStockDetail item={selected} onEdit={() => startEdit(selected)} /> : <ManagerCard title={editing ? "ویرایش کالای انبار" : "افزودن کالای انبار"} hint="مشخصات کالا، بسته‌ی خرید و موجودی اولیه را به‌ترتیب وارد کنید.">
+    {selected ? <InventoryStockDetail item={selected} onEdit={() => startEdit(selected)} onInitialize={() => onInitializeStock(selected)} /> : <ManagerCard title={editing ? "ویرایش کالای انبار" : "افزودن کالای انبار"} hint="مشخصات کالا و بسته‌ی خرید را ثبت کنید؛ مقدار نامشخص تا زمان شمارش اولیه، صفر محسوب نمی‌شود.">
       <form className="manager-form" onChangeCapture={() => setDirty(true)} onSubmit={(event) => void submit(event)}>
         <fieldset><legend>مشخصات کالا</legend>
           <div className="manager-fields inventory-stock-fields">
@@ -379,42 +356,34 @@ function StockPanel({ initialSelectedId, onDirtyChange, items, pending, pendingH
           <button className="secondary-button" type="button" onClick={() => { setDirty(true); setConversions((current) => [...current, { label: "", baseQuantityPerPack: "", isActive: true }]); }}>افزودن واحد خرید</button>
           </details>
         </fieldset>
-        <fieldset><legend>موجودی اولیه</legend>
-          {!editing || !editing.balance.trackingStartedAt ? <>
-            <label><span>روش ثبت موجودی</span><select aria-label="روش ثبت موجودی" value={openingMethod} onChange={(event) => switchOpeningMethod(event.target.value as "PACKAGE_COUNT" | "TOTAL_QUANTITY")}><option value="PACKAGE_COUNT">تعداد بسته و مقدار باز</option><option value="TOTAL_QUANTITY">مقدار کل مستقیم</option></select><small>تعویض روش، مقدار کل واردشده را حفظ می‌کند.</small></label>
-            {openingMethod === "PACKAGE_COUNT" ? <div className="manager-fields inventory-stock-fields">
-              <label><span>تعداد بسته‌های کامل</span><InventoryNumberInput required integer value={openingPackages} onValueChange={setOpeningPackages} /></label>
-              <label><span>مقدار باز ({unitLabels[baseUnit]})</span><InventoryNumberInput required value={openingLoose} onValueChange={setOpeningLoose} /></label>
-            </div> : <label><span>مقدار کل ({unitLabels[baseUnit]})</span><InventoryNumberInput required value={openingTotal} onValueChange={setOpeningTotal} /></label>}
-            <div className="inventory-summary" aria-live="polite">
-              <div><span>موجودی کل ({unitLabels[baseUnit]})</span><bdi>{openingQuantityMicros === null ? "—" : inventoryQuantity(inventoryFromMicros(openingQuantityMicros))}</bdi></div>
-              <div><span>ارزش موجودی برآوردی</span><bdi>{openingValueAmount === null ? "—" : `${inventoryNumber(formatToman(openingValueAmount))} تومان`}</bdi></div>
-            </div>
-          </> : <p className="inventory-inline-note">موجودی ثبت‌شده و گردش‌های قبلی حفظ می‌شوند. تغییر بسته‌ی مرجع روی موجودی یا خریدهای ثبت‌شده اثر ندارد.</p>}
-        </fieldset>
+        {editing && <p className="inventory-inline-note">{editing.balance.trackingStartedAt ? "موجودی ثبت‌شده و گردش‌های قبلی حفظ می‌شوند. تغییر بسته‌ی مرجع روی خریدهای ثبت‌شده اثر ندارد." : "موجودی فیزیکی هنوز نامشخص است. شمارش اولیه را جداگانه از فهرست اقلام انجام دهید."}</p>}
         <label><span><input type="checkbox" checked={isPackagingMaterial} onChange={(event) => setIsPackagingMaterial(event.target.checked)} /> این کالا بسته‌بندی است</span><small>هزینه‌ی این کالا در دستورهای تهیه، برای گزارش هزینه‌ی بسته‌بندی جداگانه ثبت می‌شود. این تغییر روی سفارش‌های گذشته اثر ندارد.</small></label>
         <label><span>حد هشدار موجودی ({unitLabels[baseUnit]}) · اختیاری</span><InventoryNumberInput aria-label={`حد هشدار موجودی (${unitLabels[baseUnit]}) · اختیاری`} aria-describedby="stock-threshold-hint" value={threshold} onValueChange={value => setThreshold(value)} placeholder="بدون هشدار" /><small id="stock-threshold-hint">خالی بگذارید تا هشدار کمبود غیرفعال باشد؛ موجودی برابر یا کمتر از این عدد هشدار می‌گیرد.</small></label>
         {localError && <p className="form-error" role="alert">{localError}</p>}
         <div className="inventory-actions"><button type="submit">{editing ? "ذخیره تغییرات" : "ثبت کالا"}</button>{editing && <button className="secondary-button" type="button" onClick={reset}>انصراف از ویرایش</button>}</div>
       </form>
     </ManagerCard>}
-    <ManagerCard title="اقلام موجودی" hint="موجودی آغازین در زمان ثبت کالا مشخص می‌شود؛ رسیدهای خرید و شمارش‌های فیزیکی آن را به‌روز می‌کنند.">
+    <ManagerCard title="اقلام موجودی" hint="تعریف کالا مستقل از شمارش فیزیکی است؛ شمارش اولیه را فقط پس از مشاهده‌ی مقدار واقعی ثبت کنید.">
+      <section className="inventory-tracking-progress" aria-labelledby="inventory-tracking-progress-title">
+        <div className="inventory-tracking-progress__heading"><div><h3 id="inventory-tracking-progress-title">پیشرفت شمارش اولیه</h3><p>{inventoryNumber(initializedCount)} از {inventoryNumber(activeItems.length)} ماده‌ی فعال شمارش شده‌اند · {inventoryNumber(initializationPercent.toFixed(2))}٪</p></div>{nextUninitializedItem && <button className="secondary-button" type="button" onClick={() => onInitializeStock(nextUninitializedItem)}>شمارش ماده‌ی بعدی: {nextUninitializedItem.name}</button>}</div>
+        <progress max={100} value={initializationPercent} aria-label={`تکمیل شمارش اولیه ${initializationPercent.toFixed(2)} درصد`} />
+      </section>
       <InventoryStockAlerts items={items} pending={pending} pendingHasMore={pendingHasMore} onNavigate={onNavigate} />
       <div className="inventory-toolbar">
         <label><span>جست‌وجوی کالا</span><input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="نام ماده یا کالای انبار" /></label>
-        <label><span>وضعیت موجودی</span><select value={stockStatus} onChange={(event) => setStockStatus(event.target.value)}><option value="">همه‌ی وضعیت‌ها</option><option value="available">دارای موجودی</option><option value="low">در حد هشدار مدیر</option><option value="empty">موجودی صفر</option><option value="untracked">مقدار آغازین ثبت نشده</option></select></label>
+        <label><span>وضعیت موجودی</span><select value={stockStatus} onChange={(event) => setStockStatus(event.target.value)}><option value="">همه‌ی وضعیت‌ها</option><option value="initialized">شمارش اولیه ثبت شده</option><option value="untracked">شمارش اولیه انجام نشده</option><option value="low">در حد هشدار مدیر</option><option value="empty">موجودی صفر</option></select></label>
         <label><span>واحد کالا</span><select value={unit} onChange={(event) => setUnit(event.target.value)}><option value="">همه‌ی واحدها</option>{Object.entries(unitLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
       </div>
       <div className="inventory-actions"><button className="primary-button" type="button" onClick={() => { if (dirty && !window.confirm("تغییرات ذخیره نشده است. کالای جدید ایجاد می‌کنید؟")) return; reset(); requestAnimationFrame(() => nameInputRef.current?.focus()); }}>افزودن کالای جدید</button><button className="secondary-button" type="button" onClick={() => { setSearch(""); setUnit(""); setStockStatus(""); }}>پاک‌کردن فیلترها</button></div><p className="inventory-result-count">{inventoryNumber(shownItems.length)} قلم از {inventoryNumber(activeItems.length)} قلم فعال</p>
-      <p className="inventory-table-hint">برای دیدن همه‌ی ستون‌ها، جدول را به طرفین بکشید.</p>
+      <p className="inventory-table-hint">برای دیدن همه‌ی ستون‌ها، جدول را به طرفین بکشید یا با کلیدهای چپ و راست جابه‌جا کنید.</p>
       <div className="inventory-table-wrap" role="region" aria-label="جدول اقلام موجودی" tabIndex={0}><table className="inventory-table"><thead><tr><th scope="col">کالا</th><th scope="col">موجودی فعلی</th><th scope="col">ارزش موجودی (تومان)</th><th scope="col">وضعیت</th><th scope="col">عملیات</th></tr></thead><tbody>{shownItems.map((item) => <tr key={item.id} className={editing?.id === item.id || selectedId === item.id ? "is-selected" : undefined}>
         <th scope="row"><button className="inventory-item-link" type="button" aria-pressed={selectedId === item.id} onClick={() => { if (dirty && !window.confirm("تغییرات ذخیره نشده است. جزئیات کالای دیگری را باز می‌کنید؟")) return; setDirty(false); setEditing(null); setSelectedId(item.id); }}>{item.name}</button><small className="inventory-cell-note">{unitLabels[item.baseUnit as Unit]}</small></th>
         <td><bdi>{item.balance.quantityOnHand === null ? "ثبت نشده" : inventoryQuantity(item.balance.quantityOnHand)}</bdi></td>
         <td><bdi>{item.balance.carryingValueAmount === null ? "ارزش‌گذاری نشده" : inventoryNumber(formatToman(item.balance.carryingValueAmount))}</bdi></td>
-        <td><span className={`inventory-status${(emptyInventoryItem(item) || lowInventoryItem(item)) ? " inventory-status--warning" : " inventory-status--success"}`}>{!item.balance.trackingStartedAt ? "مقدار آغازین ثبت نشده" : emptyInventoryItem(item) ? "موجودی صفر" : lowInventoryItem(item) ? "کمبود موجودی" : "دارای موجودی"}</span></td>
-        <td><div className="inventory-actions"><button className="secondary-button" type="button" aria-label={`ویرایش ${item.name}`} onClick={() => startEdit(item)}>ویرایش</button><button className="text-button" type="button" aria-label={`بایگانی ${item.name}`} onClick={() => confirm({ title: "بایگانی کالای انبار", detail: `قلم «${item.name}» از فهرست فعال خارج می‌شود. سابقه‌ی خرید و گردش آن حفظ می‌شود.`, actionLabel: "بایگانی کالا", danger: true, run: () => mutate(() => archiveInventoryStockItem(item.id, item.version)) })}>بایگانی</button></div></td>
+        <td><span className={`inventory-status${(emptyInventoryItem(item) || lowInventoryItem(item)) ? " inventory-status--warning" : !item.balance.trackingStartedAt ? "" : " inventory-status--success"}`}>{!item.balance.trackingStartedAt ? "شمارش اولیه انجام نشده" : emptyInventoryItem(item) ? "موجودی صفر" : lowInventoryItem(item) ? "کمبود موجودی" : "شمارش اولیه ثبت شده"}</span></td>
+        <td><div className="inventory-actions">{!item.balance.trackingStartedAt && <button className="text-button" type="button" onClick={() => onInitializeStock(item)}>ثبت شمارش اولیه</button>}<button className="secondary-button" type="button" aria-label={`ویرایش ${item.name}`} onClick={() => startEdit(item)}>ویرایش</button><button className="text-button" type="button" aria-label={`بایگانی ${item.name}`} onClick={() => confirm({ title: "بایگانی کالای انبار", detail: `قلم «${item.name}» از فهرست فعال خارج می‌شود. سابقه‌ی خرید و گردش آن حفظ می‌شود.`, actionLabel: "بایگانی کالا", danger: true, run: () => mutate(() => archiveInventoryStockItem(item.id, item.version)) })}>بایگانی</button></div></td>
       </tr>)}</tbody></table></div>
-      {shownItems.length === 0 && <InventoryEmptyState title={activeItems.length === 0 ? "هنوز کالای فعالی ثبت نشده است." : "کالایی با این فیلترها پیدا نشد."} detail={activeItems.length === 0 ? "اولین ماده‌ی اولیه یا بسته‌بندی را با واحد مبنا و موجودی آغازین ثبت کنید؛ سپس می‌توانید برای آن خرید و دستور تهیه تعریف کنید." : "نام کالا، واحد یا وضعیت موجودی را تغییر دهید تا اقلام دیگر را ببینید."} action={activeItems.length === 0 ? "تعریف اولین کالای انبار" : "نمایش همه‌ی کالاها"} onAction={() => { if (activeItems.length === 0) nameInputRef.current?.focus(); else { setSearch(""); setUnit(""); setStockStatus(""); } }} />}
+      {shownItems.length === 0 && <InventoryEmptyState title={activeItems.length === 0 ? "هنوز کالای فعالی ثبت نشده است." : "کالایی با این فیلترها پیدا نشد."} detail={activeItems.length === 0 ? "اولین ماده‌ی اولیه یا بسته‌بندی را با واحد مبنا تعریف کنید؛ شمارش اولیه را بعداً و پس از مشاهده‌ی مقدار واقعی ثبت کنید." : "نام کالا، واحد یا وضعیت موجودی را تغییر دهید تا اقلام دیگر را ببینید."} action={activeItems.length === 0 ? "تعریف اولین کالای انبار" : "نمایش همه‌ی کالاها"} onAction={() => { if (activeItems.length === 0) nameInputRef.current?.focus(); else { setSearch(""); setUnit(""); setStockStatus(""); } }} />}
     </ManagerCard>
   </div>;
 }
@@ -488,6 +457,7 @@ function PurchasePanel({ refreshVersion, onNavigate, onDirtyChange, items, mutat
     event.preventDefault();
     const received = new Date(receivedAt);
     if (Number.isNaN(received.getTime())) { setLocalError("زمان دریافت را وارد کنید."); return; }
+    if (received > new Date()) { setLocalError("زمان دریافت نمی‌تواند در آینده باشد."); return; }
     setLocalError(null);
     const purchaseInput = { receivedAt: received.toISOString(), supplier: supplier.trim() || null, lines: lines.map((line) => ({ ...(line.id ? { id: line.id } : {}), stockItemId: line.stockItemId, conversionId: line.conversionId.startsWith("snapshot:") ? line.conversionId.slice("snapshot:".length) : line.conversionId || null, purchaseUnitLabel: line.purchaseUnitLabel, purchaseQuantity: line.purchaseQuantity, directCostAmount: Number(line.directCostAmount), ...(line.useCurrentConversion ? { useCurrentConversion: true } : {}) })) };
     const result = await mutateAndReload(() => editingPurchase ? updateInventoryPurchase(editingPurchase.id, { ...purchaseInput, expectedVersion: editingPurchase.version }) : createInventoryPurchase(purchaseInput));
@@ -529,7 +499,7 @@ function PurchasePanel({ refreshVersion, onNavigate, onDirtyChange, items, mutat
     <ManagerCard title={editingPurchase ? "ویرایش پیش‌نویس خرید" : "پیش‌نویس خرید"} hint="ابتدا خرید را به‌صورت پیش‌نویس ذخیره کنید. پس از بررسی ردیف‌ها، «ثبت رسید در موجودی» مقدار و ارزش موجودی را به‌روز می‌کند.">
       {activeItems.length === 0 ? <InventoryEmptyState title="ابتدا کالای خرید را تعریف کنید" detail="برای ثبت خرید، ابتدا یک قلم فعال به موجودی اضافه کنید." action="تعریف کالای خرید" onAction={() => onNavigate("stock")} /> : <form ref={purchaseFormRef} className="manager-form" onChange={() => setDirty(true)} onSubmit={(event) => void submit(event)}>
         {localError && <p className="form-error" role="alert">{localError}</p>}
-        <div className="manager-fields"><label><span>زمان دریافت</span><input type="datetime-local" value={receivedAt} onChange={(event) => setReceivedAt(event.target.value)} required /></label><label><span>تأمین‌کننده (اختیاری)</span><input value={supplier} onChange={(event) => setSupplier(event.target.value)} /></label></div>
+        <div className="manager-fields"><label><span>زمان دریافت</span><input type="datetime-local" step="1" max={localDateTime()} value={receivedAt} onChange={(event) => setReceivedAt(event.target.value)} required /></label><label><span>تأمین‌کننده (اختیاری)</span><input value={supplier} onChange={(event) => setSupplier(event.target.value)} /></label></div>
         {lines.map((line, index) => <div className="inventory-entry-row inventory-purchase-line" key={index}>
           <InventorySearchPicker label="کالا" options={activeItems} value={line.stockItemId} onChange={(id) => { setDirty(true); changeStock(index, id); }} placeholder="جست‌وجوی کالا" required acceptExactMatchOnBlur />
           <label><span>واحد خرید</span><select value={line.conversionId} onChange={(event) => { const selected = unitsFor(line).find((unit) => unit.id === event.target.value); setLines((current) => current.map((row, rowIndex) => { if (rowIndex !== index) return row; const snapshotId = row.snapshotConversionId; return { ...row, conversionId: selected?.id ?? "", purchaseUnitLabel: selected?.label ?? "", useCurrentConversion: row.id === undefined || (snapshotId !== undefined && selected?.id === snapshotId) ? true : undefined }; })); }}>{unitsFor(line).map((unit) => <option key={`${unit.id}-${unit.label}`} value={unit.id}>{unit.title}</option>)}</select></label>
@@ -555,13 +525,13 @@ function PurchasePanel({ refreshVersion, onNavigate, onDirtyChange, items, mutat
         {filterError && <p className="form-error" role="alert">{filterError}</p>}
         <div className="inventory-actions"><button type="submit">اعمال فیلترها</button><button className="secondary-button" type="button" onClick={clearFilters}>پاک‌کردن فیلترها</button></div>
       </form>
-      <p className="inventory-table-hint">برای دیدن همه‌ی ستون‌ها، جدول را به طرفین بکشید.</p>
+      <p className="inventory-table-hint">برای دیدن همه‌ی ستون‌ها، جدول را به طرفین بکشید یا با کلیدهای چپ و راست جابه‌جا کنید.</p>
       {pageError && <p className="form-error" role="alert">{pageError} <button type="button" onClick={() => setRetryVersion((current) => current + 1)}>بارگذاری دوباره</button></p>}
       {pageLoading ? <p className="manager-empty" role="status">در حال بارگذاری خریدها…</p> : !pageError && <div className="inventory-table-wrap" role="region" aria-label="جدول خریدها" tabIndex={0}><table className="inventory-table inventory-purchase-table"><thead><tr><th scope="col">تأمین‌کننده / دریافت</th><th scope="col">اقلام</th><th scope="col">هزینه‌ی مستقیم (تومان)</th><th scope="col">وضعیت</th><th scope="col">عملیات و جزئیات</th></tr></thead><tbody>{purchases.map((purchase) => <tr key={purchase.id}>
         <th scope="row">{purchase.supplier || "بدون نام تأمین‌کننده"}<small className="inventory-cell-note">{new Date(purchase.receivedAt).toLocaleString("fa-IR", { timeZone: "Asia/Tehran", dateStyle: "short", timeStyle: "short" })}</small></th>
         <td>{inventoryNumber(purchase.lines.length)} قلم</td><td><bdi>{inventoryAmountTotal(purchase.lines.map((line) => line.directCostAmount)) === null ? "خارج از محدوده‌ی نمایش" : inventoryNumber(formatToman(inventoryAmountTotal(purchase.lines.map((line) => line.directCostAmount))!))}</bdi></td><td><span className={`inventory-status${purchase.status === "POSTED" ? " inventory-status--success" : ""}`}>{purchase.status === "POSTED" ? "رسید ثبت‌شده" : "پیش‌نویس"}</span></td>
-        <td><details className="inventory-purchase-details" open={returning?.purchase.id === purchase.id || undefined}><summary>اقلام خرید</summary><ul>{purchase.lines.map((line) => <li key={line.id}>{items.find((item) => item.id === line.stockItemId)?.name ?? "قلم بایگانی‌شده"}: {inventoryQuantity(line.baseQuantityReceived)} {unitLabels[(items.find((item) => item.id === line.stockItemId)?.baseUnit ?? "PIECE") as Unit]}، {inventoryNumber(formatToman(line.directCostAmount))} تومان</li>)}</ul></details>
-        <div className="inventory-actions">{purchase.status === "DRAFT" ? <><button className="secondary-button" type="button" onClick={() => startEditPurchase(purchase)}>ویرایش پیش‌نویس</button><button type="button" onClick={() => confirm({ title: "بررسی رسید خرید", detail: "با ثبت رسید، مقدار و ارزش موجودی بر اساس این ردیف‌ها به‌روز می‌شود.", summary: [...purchase.lines.map((line) => { const item = items.find((entry) => entry.id === line.stockItemId); return `${item?.name ?? "قلم بایگانی‌شده"}: ${line.baseQuantityReceived} ${unitLabels[(item?.baseUnit ?? "PIECE") as Unit]}، ${formatToman(line.directCostAmount)}`; }), `جمع هزینه‌ی مستقیم: ${formatToman(purchase.lines.reduce((total, line) => total + line.directCostAmount, 0))}`], actionLabel: "ثبت رسید در موجودی", run: () => { const key = `purchase:post:${purchase.id}`; return mutateAndReload(async () => { const result = await postInventoryPurchase(purchase.id, purchase.version, keyFor(key)); if (result.ok) clearKey(key); return result; }); } })}>ثبت رسید در موجودی</button></> : <button className="secondary-button" type="button" onClick={() => { const line = purchase.lines[0]; if (line) { setReturning({ purchase, lineId: line.id }); setReturnQuantity(""); setReturnReason(""); } }}>ثبت برگشت خرید</button>}</div>
+        <td><details className="inventory-purchase-details" open={returning?.purchase.id === purchase.id || undefined}><summary>اقلام خرید</summary><ul>{purchase.lines.map((line) => <li key={line.id}>{items.find((item) => item.id === line.stockItemId)?.name ?? "قلم بایگانی‌شده"}: {inventoryQuantity(line.baseQuantityReceived)} {unitLabels[(items.find((item) => item.id === line.stockItemId)?.baseUnit ?? "PIECE") as Unit]}، {inventoryNumber(formatToman(line.directCostAmount))} تومان{line.inventoryOutcome && <small className="inventory-cell-note">{line.inventoryOutcome === "APPLIED" ? "به موجودی افزوده شد" : line.inventoryOutcome === "INCLUDED_IN_COUNT" ? "در شمارش فیزیکی منظور شده؛ دوباره افزوده نشد" : "پیش از فعال‌شدن گردش موجودی ثبت شد"}</small>}</li>)}</ul></details>
+        <div className="inventory-actions">{purchase.status === "DRAFT" ? <><button className="secondary-button" type="button" onClick={() => startEditPurchase(purchase)}>ویرایش پیش‌نویس</button><button type="button" onClick={() => confirm({ title: "بررسی رسید خرید", detail: "ثبت مالی همه‌ی ردیف‌ها انجام می‌شود. موجودی فقط برای مواد فعال و رسیدهایی که در شمارش بعدی منظور نشده‌اند افزایش می‌یابد.", summary: [...purchase.lines.map((line) => { const item = items.find((entry) => entry.id === line.stockItemId); return `${item?.name ?? "قلم بایگانی‌شده"}: ${line.baseQuantityReceived} ${unitLabels[(item?.baseUnit ?? "PIECE") as Unit]}، ${formatToman(line.directCostAmount)}`; }), `جمع هزینه‌ی مستقیم: ${formatToman(purchase.lines.reduce((total, line) => total + line.directCostAmount, 0))}`], actionLabel: "ثبت رسید خرید", run: () => { const key = `purchase:post:${purchase.id}`; return mutateAndReload(async () => { const result = await postInventoryPurchase(purchase.id, purchase.version, keyFor(key)); if (result.ok) clearKey(key); return result; }); } })}>ثبت رسید خرید</button></> : <button className="secondary-button" type="button" onClick={() => { const line = purchase.lines[0]; if (line) { setReturning({ purchase, lineId: line.id }); setReturnQuantity(""); setReturnReason(""); } }}>ثبت برگشت خرید</button>}</div>
         {returning?.purchase.id === purchase.id && <form className="inventory-return-form" onChangeCapture={() => setReturnDirty(true)} onSubmit={(event) => { event.preventDefault(); const key = `purchase:return:${purchase.id}:${returning.lineId}`; void mutateAndReload(async () => { const result = await returnInventoryPurchase(purchase.id, { purchaseLineId: returning.lineId, baseQuantity: returnQuantity, occurredAt: new Date().toISOString(), reason: returnReason }, keyFor(key)); if (result.ok) { clearKey(key); setReturning(null); setReturnDirty(false); } return result; }); }}><label><span>ردیف خرید</span><select value={returning.lineId} onChange={(event) => { setReturning({ purchase, lineId: event.target.value }); setReturnQuantity(""); }}>{purchase.lines.map((line) => <option key={line.id} value={line.id}>{items.find((item) => item.id === line.stockItemId)?.name ?? "کالا"} · {line.baseQuantityReceived} {unitLabels[(items.find((item) => item.id === line.stockItemId)?.baseUnit ?? "PIECE") as Unit]}</option>)}</select></label><p>مقدار مرجوعی را با واحد مبنا وارد کنید.</p><label><span>مقدار برگشتی</span><InventoryNumberInput required value={returnQuantity} onValueChange={(value) => setReturnQuantity(value)} /></label><label><span>دلیل</span><input required value={returnReason} onChange={(event) => setReturnReason(event.target.value)} /></label><div className="inventory-actions"><button type="submit">ثبت مرجوعی</button><button className="secondary-button" type="button" onClick={() => { setReturning(null); setReturnDirty(false); }}>انصراف</button></div></form>}
       </td></tr>)}</tbody></table></div>}
       {!pageLoading && !pageError && purchases.length === 0 && <InventoryEmptyState title={hasFilters ? "خریدی با این فیلترها پیدا نشد." : "هنوز خریدی ثبت نشده است"} detail={hasFilters ? "فیلترها را پاک کنید تا همه‌ی خریدها و پیش‌نویس‌ها نمایش داده شوند." : "اولین خرید را پیش‌نویس کنید. پس از بررسی ردیف‌ها، با ثبت رسید، موجودی به‌روز می‌شود."} action={hasFilters ? "نمایش همه‌ی خریدها" : activeItems.length ? "شروع پیش‌نویس خرید" : "افزودن کالا برای اولین خرید"} onAction={() => { if (hasFilters) clearFilters(); else if (!activeItems.length) onNavigate("stock"); else purchaseFormRef.current?.querySelector<HTMLInputElement>("input")?.focus(); }} />}
@@ -964,14 +934,15 @@ function prettyMissingReason(reason: string) {
   return "برای تکمیل محاسبه، بخشی از اطلاعات لازم است";
 }
 
-function CountPanel({ refreshVersion, onOpenStock, onDirtyChange, items, pending, mutate, confirm, keyFor, clearKey }: { refreshVersion: number; onOpenStock: () => void; items: InventoryStockItem[]; pending: PendingInventoryConsumption[]; mutate: (action: () => Promise<ApiResult<unknown>>) => Promise<boolean>; confirm: (value: InventoryConfirm) => void; keyFor: (name: string) => string; clearKey: (name: string) => void } & DraftGuardProps) {
+function CountPanel({ refreshVersion, initialStockItemId, onInitialCountStarted, onOpenStock, onDirtyChange, items, mutate, confirm, keyFor, clearKey }: { refreshVersion: number; initialStockItemId: string | null; onInitialCountStarted: () => void; onOpenStock: () => void; items: InventoryStockItem[]; mutate: (action: () => Promise<ApiResult<unknown>>) => Promise<boolean>; confirm: (value: InventoryConfirm) => void; keyFor: (name: string) => string; clearKey: (name: string) => void } & DraftGuardProps) {
   const [dirty, setDirty] = useInventoryDraftGuard(onDirtyChange);
   const activeItems = items.filter((item) => item.isActive && !item.archivedAt);
   const [counts, setCounts] = useState<InventoryCount[]>([]);
   const [page, setPage] = useState({ limit: 20, nextCursor: null as string | null, hasMore: false });
   const [cursor, setCursor] = useState<string | null>(null);
   const [previousCursors, setPreviousCursors] = useState<Array<string | null>>([]);
-  const [pageLoading, setPageLoading] = useState(true);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [pageLoading, setPageLoading] = useState(false);
   const [pageError, setPageError] = useState<string | null>(null);
   const [retryVersion, setRetryVersion] = useState(0);
   const currentPersianDate = currentPersianDateInput();
@@ -980,14 +951,22 @@ function CountPanel({ refreshVersion, onOpenStock, onDirtyChange, items, pending
   const [filterError, setFilterError] = useState<string | null>(null);
   const [editingCount, setEditingCount] = useState<InventoryCount | null>(null);
   const [draftLines, setDraftLines] = useState<Array<{ stockItemId: string; expectedQuantity: string; observedQuantity: string; observedValueAmount: string }> | null>(null);
+  const [countKind, setCountKind] = useState<"OPENING" | "PHYSICAL">("PHYSICAL");
+  const [orderItemDecisions, setOrderItemDecisions] = useState<CountOrderItemDecisionDraft[]>([]);
+  const [candidateRows, setCandidateRows] = useState<InventoryCountCandidate[]>([]);
+  const [candidateOpenStockItemIds, setCandidateOpenStockItemIds] = useState<string[]>([]);
+  const [candidateLoading, setCandidateLoading] = useState(false);
+  const [candidateError, setCandidateError] = useState<string | null>(null);
+  const candidateErrorParts = candidateError?.split(" کد پیگیری: ", 2) ?? [];
+  const [loadedCandidateStockIdKey, setLoadedCandidateStockIdKey] = useState<string | null>(null);
+  const [candidateRetry, setCandidateRetry] = useState(0);
   const countFormRef = useRef<HTMLFormElement>(null);
   const [itemSearch, setItemSearch] = useState("");
   const hasFilters = !!(appliedFilters.search || appliedFilters.from || appliedFilters.to || appliedFilters.status || cursor);
   const clearFilters = () => { setFilters({ search: "", fromYear: currentPersianDate.year, fromValue: "", toYear: currentPersianDate.year, toValue: "", status: "" }); setAppliedFilters({ search: "", from: "", to: "", status: "" }); setFilterError(null); setCursor(null); setPreviousCursors([]); };
   const [reason, setReason] = useState("");
-  const [reconcile, setReconcile] = useState<string[]>([]);
-  const countOptions = activeItems.filter((item) => !!item.balance.trackingStartedAt).map((item) => ({ stockItemId: item.id, expectedQuantity: item.balance.quantityOnHand ?? "0", observedQuantity: item.balance.quantityOnHand ?? "0", observedValueAmount: String(item.balance.carryingValueAmount ?? 0) }));
-  const lines = draftLines ?? countOptions;
+  const countOptions = activeItems.filter((item) => countKind === "OPENING" ? !item.balance.trackingStartedAt : !!item.balance.trackingStartedAt).map((item) => ({ stockItemId: item.id, expectedQuantity: item.balance.quantityOnHand ?? "", observedQuantity: countKind === "OPENING" ? "" : item.balance.quantityOnHand ?? "", observedValueAmount: countKind === "OPENING" ? "" : String(item.balance.carryingValueAmount ?? 0) }));
+  const lines = draftLines ?? (countKind === "PHYSICAL" ? countOptions : []);
   const activeItemsById = new Map(activeItems.map((item) => [item.id, item]));
   const matchingCountOptions = countOptions.filter((line) =>
     inventorySearchMatches(activeItemsById.get(line.stockItemId)?.name ?? "", itemSearch));
@@ -995,22 +974,92 @@ function CountPanel({ refreshVersion, onOpenStock, onDirtyChange, items, pending
   const orderedLines = itemSearch.trim()
     ? [...lines.filter((line) => matchingCountIds.has(line.stockItemId)), ...lines.filter((line) => !matchingCountIds.has(line.stockItemId))]
     : lines;
-  const hasQuantityDifference = lines.some((line) => {
+  const hasQuantityDifference = countKind === "PHYSICAL" && lines.some((line) => {
     const currentQuantity = activeItemsById.get(line.stockItemId)?.balance.quantityOnHand ?? line.expectedQuantity;
     return normalizeInventoryQuantity(line.observedQuantity) !== normalizeInventoryQuantity(currentQuantity);
   });
+  const countedStockIds = new Set(lines.map((line) => line.stockItemId));
+  const candidateStockIdKey = [...countedStockIds].sort().join(",");
+  const decisionKey = (entry: { orderItemId: string; stockItemId: string }) => `${entry.orderItemId}:${entry.stockItemId}`;
+  const decisionsByKey = new Map(orderItemDecisions.map((entry) => [decisionKey(entry), entry]));
+  const unresolvedCandidateCount = candidateRows.filter((candidate) => !decisionsByKey.has(decisionKey(candidate)) || decisionsByKey.get(decisionKey(candidate))?.includedInCount === null).length;
+  const candidateReviewReady = loadedCandidateStockIdKey === candidateStockIdKey && !candidateLoading && !candidateError && unresolvedCandidateCount === 0;
+  const nextOpeningOption = countKind === "OPENING" ? countOptions[0] : undefined;
+  useEffect(() => {
+    if (!initialStockItemId) return;
+    const item = items.find((entry) => entry.id === initialStockItemId && entry.isActive && !entry.archivedAt && !entry.balance.trackingStartedAt);
+    if (item) {
+      setCountKind("OPENING");
+      setEditingCount(null);
+      setReason("");
+      setOrderItemDecisions([]);
+      setCandidateOpenStockItemIds([]);
+      setDraftLines([{ stockItemId: item.id, expectedQuantity: "", observedQuantity: "", observedValueAmount: "" }]);
+    }
+    onInitialCountStarted();
+  }, [initialStockItemId, items, onInitialCountStarted]);
   useEffect(() => {
     let current = true;
+    const stockItemIds = candidateStockIdKey ? candidateStockIdKey.split(",") : [];
+    if (!stockItemIds.length) {
+      setCandidateRows([]);
+      setCandidateError(null);
+      setCandidateLoading(false);
+      setLoadedCandidateStockIdKey("");
+      return () => { current = false; };
+    }
+    setCandidateLoading(true);
+    setCandidateError(null);
+    setLoadedCandidateStockIdKey(null);
+    void (async () => {
+      try {
+        const batches = [];
+        for (let index = 0; index < stockItemIds.length; index += 100) batches.push(stockItemIds.slice(index, index + 100));
+        const results = await Promise.all(batches.map((batch) => readInventoryCountCandidates(batch)));
+        if (!current) return;
+        const failed = results.find((result) => !result.ok);
+        if (failed && !failed.ok) {
+          setCandidateRows([]);
+          setCandidateError(resultError(failed));
+        } else {
+          const rows = results.flatMap((result) => result.ok ? result.data.data.candidates : []);
+          setCandidateRows(rows);
+          setOrderItemDecisions((saved) => {
+            const existing = new Map(saved.map((entry) => [decisionKey(entry), entry]));
+            const persisted = new Map((editingCount?.orderItemDecisions ?? []).map((entry) => [decisionKey(entry), entry]));
+            return rows.map((candidate) => {
+              const key = decisionKey(candidate);
+              const prior = existing.get(key) ?? persisted.get(key);
+              return { orderItemId: candidate.orderItemId, stockItemId: candidate.stockItemId, includedInCount: prior?.includedInCount ?? null };
+            });
+          });
+          setCandidateOpenStockItemIds(rows.length ? [...new Set(rows.map((entry) => entry.stockItemId))] : []);
+          setLoadedCandidateStockIdKey(candidateStockIdKey);
+        }
+      } catch {
+        if (current) {
+          setCandidateRows([]);
+          setCandidateError("سفارش‌های باز مرتبط با این شمارش دریافت نشد. دوباره تلاش کنید.");
+        }
+      } finally {
+        if (current) setCandidateLoading(false);
+      }
+    })();
+    return () => { current = false; };
+  }, [candidateStockIdKey, candidateRetry]);
+  useEffect(() => {
+    let current = true;
+    if (!historyOpen) return () => { current = false; };
     setPageLoading(true);
     setPageError(null);
-    void readInventoryCounts({ limit: page.limit, kind: "PHYSICAL", ...(cursor ? { cursor } : {}), ...(appliedFilters.search ? { search: appliedFilters.search } : {}), ...(appliedFilters.from ? { from: appliedFilters.from } : {}), ...(appliedFilters.to ? { to: appliedFilters.to } : {}), ...(appliedFilters.status ? { status: appliedFilters.status as "DRAFT" | "POSTED" } : {}) }).then((result) => {
+    void readInventoryCounts({ limit: page.limit, ...(cursor ? { cursor } : {}), ...(appliedFilters.search ? { search: appliedFilters.search } : {}), ...(appliedFilters.from ? { from: appliedFilters.from } : {}), ...(appliedFilters.to ? { to: appliedFilters.to } : {}), ...(appliedFilters.status ? { status: appliedFilters.status as "DRAFT" | "POSTED" } : {}) }).then((result) => {
       if (!current) return;
       if (result.ok) { setCounts(result.data.data.counts); setPage(result.data.data.page); }
       else setPageError(resultError(result));
       setPageLoading(false);
     });
     return () => { current = false; };
-  }, [appliedFilters, cursor, page.limit, refreshVersion, retryVersion]);
+  }, [appliedFilters, cursor, historyOpen, page.limit, refreshVersion, retryVersion]);
   const mutateAndReload = async (action: () => Promise<ApiResult<unknown>>) => {
     const ok = await mutate(action);
     if (ok) { setCursor(null); setPreviousCursors([]); }
@@ -1027,51 +1076,82 @@ function CountPanel({ refreshVersion, onOpenStock, onDirtyChange, items, pending
     setPreviousCursors([]);
     setAppliedFilters({ search: filters.search.trim(), from: from ? tehranDayBoundary(from) : "", to: to ? tehranDayBoundary(to, true) : "", status: filters.status });
   };
-  const startEdit = (count: InventoryCount) => { if (dirty && !window.confirm("تغییرات شمارش ذخیره نشده است. شمارش دیگری را باز می‌کنید؟")) return; setDirty(false); setItemSearch(""); requestAnimationFrame(() => countFormRef.current?.querySelector<HTMLInputElement>("[data-inventory-number]")?.focus()); setEditingCount(count); setReason(count.reason ?? ""); setDraftLines(count.lines.map((line) => ({ stockItemId: line.stockItemId, expectedQuantity: line.expectedQuantity ?? "0", observedQuantity: line.observedQuantity, observedValueAmount: String(line.observedValueAmount) }))); };
-  const resetCountDraft = () => { setDirty(false); setEditingCount(null); setItemSearch(""); setReason(""); setDraftLines(null); };
-  const submit = async (event: FormEvent) => { event.preventDefault(); const countLines = lines.map((line) => ({ stockItemId: line.stockItemId, observedQuantity: line.observedQuantity, observedValueAmount: Number(line.observedValueAmount) })); const countInput = { lines: countLines, ...(reason.trim() ? { reason: reason.trim() } : {}) }; const result = await mutateAndReload(() => editingCount ? updateInventoryCount(editingCount.id, { ...countInput, expectedVersion: editingCount.version }) : createInventoryCount({ ...countInput, kind: "PHYSICAL" })); if (result) resetCountDraft(); };
-  return <div className="manager-grid">
-    <ManagerCard title="شمارش فیزیکی موجودی" hint="مقدار و ارزش ثبت‌شده را با شمارش واقعی جایگزین کنید. اگر سفارشی هنوز از موجودی کم نشده، پیش از ثبت شمارش آن را انتخاب کنید.">
-      <p className="inventory-note">مقدار واقعی و ارزش کل هر قلم را وارد کنید. برای به‌روزرسانی موجودی، پیش‌نویس را ذخیره کنید و سپس در فهرست پیش‌نویس‌ها «ثبت شمارش» را بزنید.</p>
+  const startEdit = (count: InventoryCount) => { if (dirty && !window.confirm("تغییرات شمارش ذخیره نشده است. شمارش دیگری را باز می‌کنید؟")) return; setHistoryOpen(false); setDirty(false); setItemSearch(""); setCandidateOpenStockItemIds([]); setCountKind(count.kind); setOrderItemDecisions(count.orderItemDecisions.map(({ orderItemId, stockItemId, includedInCount }) => ({ orderItemId, stockItemId, includedInCount }))); requestAnimationFrame(() => countFormRef.current?.querySelector<HTMLInputElement>("[data-inventory-number]")?.focus()); setEditingCount(count); setReason(count.reason ?? ""); setDraftLines(count.lines.map((line) => ({ stockItemId: line.stockItemId, expectedQuantity: line.expectedQuantity ?? "", observedQuantity: line.observedQuantity, observedValueAmount: String(line.observedValueAmount) }))); };
+  const resetCountDraft = () => { setDirty(false); setEditingCount(null); setItemSearch(""); setReason(""); setDraftLines(null); setCountKind("PHYSICAL"); setOrderItemDecisions([]); setCandidateOpenStockItemIds([]); setCandidateRows([]); setLoadedCandidateStockIdKey(null); };
+  const submit = async (event: FormEvent) => { event.preventDefault(); if (!candidateReviewReady) return; const countLines = lines.map((line) => ({ stockItemId: line.stockItemId, observedQuantity: line.observedQuantity, observedValueAmount: Number(line.observedValueAmount) })); const countInput = { lines: countLines, orderItemDecisions: orderItemDecisions.filter((entry) => entry.includedInCount !== null).map(({ includedInCount, ...entry }) => ({ ...entry, includedInCount: includedInCount === true })), ...(reason.trim() ? { reason: reason.trim() } : {}) }; const result = await mutateAndReload(() => editingCount ? updateInventoryCount(editingCount.id, { ...countInput, expectedVersion: editingCount.version }) : createInventoryCount({ ...countInput, kind: countKind })); if (result) { resetCountDraft(); setHistoryOpen(true); } };
+  const countSelection = countOptions.length > 0 && <fieldset className="inventory-option-choices inventory-count-options">
+    <legend>اقلام این شمارش</legend>
+    <label className="inventory-count-search">
+      <span>جست‌وجوی قلم برای شمارش</span>
+      <input type="search" value={itemSearch} placeholder="نام قلم موجودی"
+        onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing) event.preventDefault(); }}
+        onChange={(event) => { event.stopPropagation(); setItemSearch(event.target.value); }} />
+    </label>
+    <p className="inventory-cell-note" role="status">{inventoryNumber(lines.length)} قلم برای شمارش انتخاب شده است.</p>
+    <div className="inventory-count-options__list">
+      {matchingCountOptions.map((eligible) => <label key={eligible.stockItemId}>
+        <input type="checkbox" checked={lines.some((line) => line.stockItemId === eligible.stockItemId)}
+          onChange={(event) => {
+            const checked = event.currentTarget.checked;
+            const base = draftLines ?? (countKind === "PHYSICAL" ? countOptions : []);
+            setDraftLines(checked ? [...base, eligible] : base.filter((line) => line.stockItemId !== eligible.stockItemId));
+            if (!checked) {
+              setOrderItemDecisions((current) => current.filter((entry) => entry.stockItemId !== eligible.stockItemId));
+              setCandidateOpenStockItemIds((current) => current.filter((id) => id !== eligible.stockItemId));
+            }
+          }} />
+        شمارش {activeItemsById.get(eligible.stockItemId)?.name}
+      </label>)}
+    </div>
+    {matchingCountOptions.length === 0 && <p className="inventory-cell-note" role="status">قلمی با این نام پیدا نشد.</p>}
+  </fieldset>;
+  return <div className="manager-grid inventory-count-layout">
+    <ManagerCard title={editingCount ? "ویرایش پیش‌نویس شمارش" : countKind === "OPENING" ? "شمارش اولیه و شروع پیگیری موجودی" : "شمارش فیزیکی موجودی"} hint="مقدار نامشخص با موجودی صفر فرق دارد؛ شمارش را با مشاهده‌ی مقدار واقعی ثبت کنید.">
+      {countKind === "OPENING" ? <p className="inventory-note">پس از ثبت شمارش اولیه، پیگیری موجودی هر ماده از مقدار مشاهده‌شده‌ی همان ماده شروع می‌شود. می‌توانید چند ماده را در یک پیش‌نویس بگنجانید؛ مقدار و زمان شروع هر ماده جداگانه ثبت می‌شود.</p> : <p className="inventory-note">مقدار واقعی و ارزش کل همان ماده را وارد کنید. پیش‌نویس را بسازید و سپس از فهرست، شمارش را ثبت کنید.</p>}
       <form ref={countFormRef} className="manager-form inventory-count-form" onChange={() => setDirty(true)} onSubmit={(event) => void submit(event)}>
-        {countOptions.length > 0 && <fieldset className="inventory-option-choices inventory-count-options">
-          <legend>اقلام این شمارش</legend>
-          <label className="inventory-count-search">
-            <span>جست‌وجوی قلم برای شمارش</span>
-            <input type="search" value={itemSearch} placeholder="نام قلم موجودی"
-              onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing) event.preventDefault(); }}
-              onChange={(event) => { event.stopPropagation(); setItemSearch(event.target.value); }} />
-          </label>
-          <p className="inventory-cell-note" role="status">{inventoryNumber(lines.length)} قلم برای شمارش انتخاب شده است.</p>
-          <div className="inventory-count-options__list">
-            {matchingCountOptions.map((eligible) => <label key={eligible.stockItemId}>
-              <input type="checkbox" checked={lines.some((line) => line.stockItemId === eligible.stockItemId)}
-                onChange={(event) => {
-                  const checked = event.currentTarget.checked;
-                  setDraftLines((current) => checked ? [...(current ?? countOptions), eligible] : (current ?? countOptions).filter((line) => line.stockItemId !== eligible.stockItemId));
-                }} />
-              شمارش {activeItemsById.get(eligible.stockItemId)?.name}
-            </label>)}
-          </div>
-          {matchingCountOptions.length === 0 && <p className="inventory-cell-note" role="status">قلمی با این نام پیدا نشد.</p>}
-        </fieldset>}
+        <label><span>نوع شمارش</span><select value={countKind} disabled={!!editingCount} onChange={(event) => { const next = event.target.value as "OPENING" | "PHYSICAL"; setCountKind(next); setDraftLines(null); setOrderItemDecisions([]); setCandidateOpenStockItemIds([]); setDirty(true); }}><option value="OPENING">شمارش اولیه و فعال‌سازی این ماده</option><option value="PHYSICAL">شمارش فیزیکی ماده‌ی فعال</option></select></label>
+        {countSelection && (countKind === "OPENING" ? <div className="inventory-count-opening-picker">
+          {lines.length === 0 && nextOpeningOption && <div className="inventory-count-next">
+            <div><strong>ماده‌ی بعدی برای شمارش</strong><span>{activeItemsById.get(nextOpeningOption.stockItemId)?.name}</span></div>
+            <button className="primary-button" type="button" onClick={() => setDraftLines([nextOpeningOption])}>شروع شمارش این ماده</button>
+          </div>}
+          <details className="inventory-count-selection">
+            <summary>{lines.length ? "افزودن ماده‌ی دیگر به همین پیش‌نویس" : "جست‌وجو یا انتخاب ماده‌ی دیگری"}</summary>
+            {countSelection}
+          </details>
+        </div> : countSelection)}
+        {candidateError && <p className="form-error inventory-count-candidate-error" role="alert"><strong>بازبینی سفارش‌های باز کامل نشد.</strong> {candidateErrorParts[0]}{candidateErrorParts[1] && <><br /><small>کد پیگیری: <bdi>{candidateErrorParts[1]}</bdi></small></>}<br /><span>مقدارهای واردشده در این فرم باقی مانده‌اند؛ تا پایان بازبینی، پیش‌نویس شمارش ذخیره نمی‌شود.</span> <button className="text-button" type="button" disabled={candidateLoading} aria-label="بارگذاری دوباره‌ی بازبینی سفارش‌ها" onClick={() => setCandidateRetry((current) => current + 1)}>دریافت دوباره‌ی فهرست سفارش‌ها</button></p>}
         {orderedLines.map((line) => {
           const item = activeItemsById.get(line.stockItemId);
           const unitLabel = item ? unitLabels[item.baseUnit as Unit] : "";
           const changeLine = (patch: Partial<Pick<typeof line, "observedQuantity" | "observedValueAmount">>) =>
-            setDraftLines((current) => (current ?? countOptions).map((row) => row.stockItemId === line.stockItemId ? { ...row, ...patch } : row));
+            setDraftLines((current) => (current ?? (countKind === "PHYSICAL" ? countOptions : [])).map((row) => row.stockItemId === line.stockItemId ? { ...row, ...patch } : row));
+          const candidates = candidateRows.filter((candidate) => candidate.stockItemId === line.stockItemId);
           return <div className="inventory-count-line" role="group" aria-label={item?.name ?? "کالا"} key={line.stockItemId}>
-            <div><strong>{item?.name ?? "کالا"}</strong><small className="inventory-cell-note">مقدار ثبت‌شده <bdi>{inventoryQuantity(item?.balance.quantityOnHand ?? line.expectedQuantity)}</bdi> {unitLabel}</small></div>
+            <div><strong>{item?.name ?? "کالا"}</strong><small className="inventory-cell-note">{item?.balance.quantityOnHand === null ? "مقدار فعلی نامشخص" : <>مقدار فعلی <bdi>{inventoryQuantity(item?.balance.quantityOnHand ?? line.expectedQuantity)}</bdi> {unitLabel}</>}</small></div>
             <label><span>مقدار {unitLabel}</span><InventoryNumberInput required value={line.observedQuantity} onValueChange={(observedQuantity) => changeLine({ observedQuantity })} /></label>
             <label><span>ارزش موجودی (تومان)</span><InventoryNumberInput required integer value={line.observedValueAmount} onValueChange={(observedValueAmount) => changeLine({ observedValueAmount })} /></label>
+            <details className="inventory-count-candidates" onToggle={(event) => {
+              const isOpen = event.currentTarget.open;
+              setCandidateOpenStockItemIds((current) => isOpen
+                ? current.includes(line.stockItemId) ? current : [...current, line.stockItemId]
+                : current.filter((id) => id !== line.stockItemId));
+            }}>
+              <summary>بررسی سفارش‌های بازی که در شمارش این ماده لحاظ شده‌اند</summary>
+              {!candidateOpenStockItemIds.includes(line.stockItemId) ? null : candidateLoading ? <p className="inventory-cell-note" role="status">در حال بررسی سفارش‌های مرتبط…</p> : candidateError ? null : candidates.length ? <fieldset><legend>برای هر سفارش مشخص کنید مصرف در مقدار مشاهده‌شده بوده یا نه</legend>{candidates.map((candidate) => { const decision = decisionsByKey.get(decisionKey(candidate)); const radioName = `count-decision-${candidate.orderItemId}-${candidate.stockItemId}`; const choose = (includedInCount: boolean) => setOrderItemDecisions((current) => [...current.filter((entry) => decisionKey(entry) !== decisionKey(candidate)), { orderItemId: candidate.orderItemId, stockItemId: candidate.stockItemId, includedInCount }]); return <div className="inventory-count-candidate" key={decisionKey(candidate)}><p>سفارش #{candidate.orderNumber} · {candidate.productName} · {candidate.paymentStatus === "PARTIALLY_PAID" ? "نیمه‌پرداخت" : "پرداخت‌نشده"} · نیاز {candidate.requiredQuantity} {unitLabel}</p><label><input type="radio" name={radioName} checked={decision?.includedInCount === true} onChange={() => choose(true)} />مصرف در مقدار شمارش‌شده لحاظ شده</label><label><input type="radio" name={radioName} checked={decision?.includedInCount === false} onChange={() => choose(false)} />مصرف در مقدار شمارش‌شده لحاظ نشده</label></div>; })}</fieldset> : <p className="inventory-cell-note">سفارش باز مرتبطی برای این ماده پیدا نشد.</p>}
+            </details>
           </div>;
         })}
-        {lines.length === 0 && (countOptions.length === 0 ? <InventoryEmptyState title="هنوز کالایی آماده‌ی شمارش نیست" detail="ابتدا مقدار و ارزش آغازین یک کالای فعال را در اقلام موجودی ثبت کنید؛ سپس آن را اینجا بشمارید." action="تکمیل موجودی آغازین" onAction={onOpenStock} /> : <p className="inventory-note">برای ثبت شمارش، حداقل یک قلم را از فهرست «اقلام این شمارش» انتخاب کنید.</p>)}
+        {candidateLoading && <p className="inventory-cell-note" role="status">در حال بررسی سفارش‌های باز مرتبط با مواد این شمارش…</p>}
+        {lines.length === 0 && (countOptions.length === 0 ? <InventoryEmptyState title={countKind === "OPENING" ? "ماده‌ی شمارش‌نشده‌ای باقی نمانده است" : "هنوز ماده‌ای با شمارش اولیه آماده نیست"} detail={countKind === "OPENING" ? "همه‌ی مواد فعال شمارش اولیه دارند." : "برای هر ماده، از اقلام موجودی اقدام «ثبت شمارش اولیه» را بزنید."} {...(countKind === "OPENING" ? {} : { action: "رفتن به اقلام موجودی", onAction: onOpenStock })} /> : <p className="inventory-note">برای ثبت شمارش، حداقل یک ماده را از فهرست بالا انتخاب کنید.</p>)}
         {hasQuantityDifference && <label><span>دلیل اختلاف موجودی (برای کل شمارش)</span><textarea required maxLength={500} value={reason} onChange={(event) => setReason(event.target.value)} placeholder="علت تفاوت مقدار شمارش‌شده با موجودی ثبت‌شده را بنویسید" /></label>}
-        <div className="inventory-actions"><button type="submit" disabled={!lines.length || (hasQuantityDifference && !reason.trim())}>{editingCount ? "ذخیره پیش‌نویس شمارش" : "ایجاد پیش‌نویس شمارش"}</button>{editingCount && <button className="secondary-button" type="button" onClick={resetCountDraft}>انصراف از ویرایش</button>}</div>
+        {!candidateLoading && !candidateError && loadedCandidateStockIdKey === candidateStockIdKey && unresolvedCandidateCount > 0 && <p className="inventory-note" role="status">برای {inventoryNumber(unresolvedCandidateCount)} سفارش باز، مشخص کنید مصرف در مقدار شمارش‌شده بوده یا نه.</p>}
+        <div className="inventory-actions"><button type="submit" disabled={!lines.length || !candidateReviewReady || (hasQuantityDifference && !reason.trim())}>{editingCount ? "ذخیره پیش‌نویس شمارش" : "ایجاد پیش‌نویس شمارش"}</button>{editingCount && <button className="secondary-button" type="button" onClick={resetCountDraft}>انصراف از ویرایش</button>}</div>
       </form>
     </ManagerCard>
-    <ManagerCard title="پیش‌نویس و شمارش‌های ثبت‌شده" hint="شمارش ثبت‌شده و اختلاف آن با موجودی قبلی در سابقه می‌ماند.">
+    <details className="manager-card inventory-count-history" open={historyOpen} onToggle={(event) => setHistoryOpen(event.currentTarget.open)}>
+      <summary><span><strong>پیش‌نویس و شمارش‌های ثبت‌شده</strong><span>برای بازکردن پیش‌نویس یا مرور سابقه شمارش را باز کنید.</span></span></summary>
+      <div className="inventory-count-history-body">
       <form className="manager-form inventory-history-filter" onSubmit={applyFilters}>
         <div className="manager-fields">
           <label><span>جست‌وجوی کالا</span><input value={filters.search} onChange={(event) => setFilters((current) => ({ ...current, search: event.target.value }))} placeholder="نام کالا" /></label>
@@ -1083,21 +1163,28 @@ function CountPanel({ refreshVersion, onOpenStock, onDirtyChange, items, pending
         <div className="inventory-actions"><button type="submit">اعمال فیلترها</button><button className="secondary-button" type="button" onClick={clearFilters}>پاک‌کردن فیلترها</button></div>
       </form>
       {pageError && <p className="form-error" role="alert">{pageError} <button type="button" onClick={() => setRetryVersion((current) => current + 1)}>بارگذاری دوباره</button></p>}
-      {pageLoading ? <p className="manager-empty" role="status">در حال بارگذاری شمارش‌ها…</p> : !pageError && <ul className="inventory-list">{counts.map((count) => <li key={count.id}><div><strong>شمارش فیزیکی · {count.status === "POSTED" ? "ثبت‌شده" : "پیش‌نویس"}</strong><small>{new Date(count.createdAt).toLocaleString("fa-IR-u-nu-latn")}</small><small>{count.lines.map((line) => { const item = items.find((entry) => entry.id === line.stockItemId); return `${item?.name ?? "کالا"}: ${line.observedQuantity}${line.differenceQuantity === null ? "" : ` (اختلاف ${line.differenceQuantity})`}`; }).join("، ")}</small>{count.reason && <small>دلیل اختلاف: {count.reason}</small>}</div>
+      {pageLoading ? <p className="manager-empty" role="status">در حال بارگذاری شمارش‌ها…</p> : !pageError && <ul className="inventory-list">{counts.map((count) => <li key={count.id}><div><strong>{count.kind === "OPENING" ? "شمارش اولیه" : "شمارش فیزیکی"} · {count.status === "POSTED" ? "ثبت‌شده" : "پیش‌نویس"}</strong><small>{new Date(count.createdAt).toLocaleString("fa-IR-u-nu-latn")}</small><small>{count.lines.map((line) => { const item = items.find((entry) => entry.id === line.stockItemId); return `${item?.name ?? "کالا"}: ${line.observedQuantity}${line.differenceQuantity === null ? "" : ` (اختلاف ${line.differenceQuantity})`}`; }).join("، ")}</small>{(count.reconciledComponents?.length ?? 0) > 0 && <small>کسری سفارش‌های تطبیق‌شده: {count.reconciledComponents?.map((component) => `سفارش #${component.orderNumber} · ${component.productName} · ${component.quantity}`).join("، ")}</small>}{count.reason && <small>دلیل اختلاف: {count.reason}</small>}</div>
         {count.status === "DRAFT" && <div className="inventory-count-actions">
           <button className="secondary-button" type="button" onClick={() => startEdit(count)}>ویرایش شمارش</button>
-          {count.kind === "PHYSICAL" && pending.length > 0 && <fieldset><legend>سفارش‌هایی که هنوز از موجودی کم نشده‌اند</legend>{pending.map((entry) => <label key={entry.id}><input type="checkbox" checked={reconcile.includes(entry.id)} onChange={(event) => setReconcile((current) => event.target.checked ? [...current, entry.id] : current.filter((id) => id !== entry.id))} />سفارش {entry.orderNumber} · هزینه‌ی محاسبه‌شده {formatToman(entry.knownCogsAmount)}</label>)}</fieldset>}
-          <button type="button" onClick={() => { const absorbedIds = count.kind === "PHYSICAL" ? reconcile.filter((id) => pending.some((entry) => entry.id === id)) : []; const absorbed = pending.filter((entry) => absorbedIds.includes(entry.id)); confirm({ title: "بررسی ثبت شمارش", detail: count.kind === "OPENING" ? "با ثبت موجودی آغازین، مقدار و ارزش این کالاها مبنای موجودی می‌شود." : "با ثبت شمارش فیزیکی، مقدار و ارزش ثبت‌شده با مقدار مشاهده‌شده جایگزین می‌شود.", summary: [...count.lines.map((line) => { const item = items.find((entry) => entry.id === line.stockItemId); return `${item?.name ?? "کالا"}: ${line.observedQuantity} ${unitLabels[(item?.baseUnit ?? "PIECE") as Unit]}، ارزش ${formatToman(line.observedValueAmount)}${line.differenceQuantity === null ? "" : `، اختلاف ${line.differenceQuantity}`}`; }), ...(count.kind === "PHYSICAL" ? [absorbed.length ? `سفارش‌های در انتظار کسر که در این شمارش لحاظ می‌شوند: ${absorbed.map((entry) => entry.orderNumber).join("، ")}` : "هیچ سفارش در انتظار کسر در این شمارش انتخاب نشده است."] : [])], actionLabel: "ثبت شمارش در موجودی", run: () => { const key = `count:post:${count.id}`; return mutateAndReload(async () => { const result = await postInventoryCount(count.id, { expectedVersion: count.version, absorbedOrderConsumptionIds: absorbedIds }, keyFor(key)); if (result.ok) { clearKey(key); setReconcile([]); } return result; }); } }); }}>ثبت شمارش</button>
+          <button type="button" onClick={() => { const selectedCountedOrders = count.absorbedOrderItems.length; confirm({ title: "بررسی ثبت شمارش", detail: count.kind === "OPENING" ? "این مقدار، مرز آغاز گردش موجودی این ماده می‌شود. از این زمان به بعد، مصرف‌های واجد شرایط به‌طور خودکار از موجودی آن کم می‌شوند." : "مقدار و ارزش ثبت‌شده جایگزین موجودی فعلی می‌شود و کسری‌های باز همین مواد با این شمارش تطبیق داده می‌شوند.", summary: [...count.lines.map((line) => { const item = items.find((entry) => entry.id === line.stockItemId); return `${item?.name ?? "کالا"}: ${line.observedQuantity} ${unitLabels[(item?.baseUnit ?? "PIECE") as Unit]}، ارزش ${formatToman(line.observedValueAmount)}${line.differenceQuantity === null ? "" : `، اختلاف ${line.differenceQuantity}`}`; }), ...(selectedCountedOrders ? [`اقلام سفارش‌های باز که در شمارش لحاظ شده‌اند: ${inventoryNumber(selectedCountedOrders)}`, ...count.absorbedOrderItems.map((entry) => entry.orderNumber ? `سفارش #${entry.orderNumber} · ${entry.productName ?? "محصول"} · نیاز ${entry.quantity ?? "نامشخص"}` : `ردیف سفارش ${entry.orderItemId}`)] : [])], actionLabel: "ثبت شمارش در موجودی", run: () => { const key = `count:post:${count.id}`; return mutateAndReload(async () => { const result = await postInventoryCount(count.id, { expectedVersion: count.version }, keyFor(key)); if (result.ok) clearKey(key); return result; }); } }); }}>ثبت شمارش</button>
         </div>}
       </li>)}</ul>}
-      {!pageLoading && !pageError && counts.length === 0 && <InventoryEmptyState title={hasFilters ? "شمارشی با این فیلترها پیدا نشد." : "هنوز شمارش فیزیکی ثبت نشده است"} detail={hasFilters ? "فیلترها را پاک کنید تا پیش‌نویس‌ها و شمارش‌های ثبت‌شده را ببینید." : "کالاهای شمرده‌شده را در فرم انتخاب کنید و مقدار واقعی را وارد کنید. پیش‌نویس پس از ذخیره در این فهرست می‌آید."} action={hasFilters ? "نمایش همه‌ی شمارش‌ها" : "شروع شمارش"} onAction={() => { if (hasFilters) clearFilters(); else countFormRef.current?.querySelector<HTMLInputElement | HTMLButtonElement>("input, button")?.focus(); }} />}
+      {!pageLoading && !pageError && counts.length === 0 && <InventoryEmptyState title={hasFilters ? "شمارشی با این فیلترها پیدا نشد." : "هنوز شمارشی ثبت نشده است"} detail={hasFilters ? "فیلترها را پاک کنید تا پیش‌نویس‌ها و شمارش‌های ثبت‌شده را ببینید." : "از اقلام موجودی، شمارش اولیه‌ی هر ماده را شروع کنید یا یک شمارش فیزیکی برای مواد فعال بسازید."} action={hasFilters ? "نمایش همه‌ی شمارش‌ها" : "شروع شمارش اولیه"} onAction={() => { if (hasFilters) clearFilters(); else { setCountKind("OPENING"); countFormRef.current?.querySelector<HTMLInputElement | HTMLButtonElement>("input, button")?.focus(); } }} />}
       <div className="inventory-actions inventory-history-pagination"><button className="secondary-button" type="button" disabled={pageLoading || !!pageError || previousCursors.length === 0} onClick={() => { const previous = previousCursors[previousCursors.length - 1] ?? null; setPreviousCursors((current) => current.slice(0, -1)); setCursor(previous); }}>صفحه‌ی قبل</button><span>صفحه‌ی {previousCursors.length + 1}</span><button className="secondary-button" type="button" disabled={pageLoading || !!pageError || !page.hasMore || !page.nextCursor} onClick={() => { if (!page.nextCursor) return; setPreviousCursors((current) => [...current, cursor]); setCursor(page.nextCursor); }}>صفحه‌ی بعد</button></div>
-    </ManagerCard>
+      </div>
+    </details>
   </div>;
 }
 
-function HistoryPanel({ pending, items, refreshVersion }: { pending: PendingInventoryConsumption[]; items: InventoryStockItem[]; refreshVersion: number }) {
+function HistoryPanel({ pending, pendingPage: initialPendingPage, items, refreshVersion }: { pending: PendingInventoryConsumption[]; pendingPage: { limit: number; nextCursor: string | null; hasMore: boolean }; items: InventoryStockItem[]; refreshVersion: number }) {
   const inventoryItemsById = new Map(items.map((item) => [item.id, item]));
+  const [pendingEntries, setPendingEntries] = useState(pending);
+  const [pendingListPage, setPendingListPage] = useState(initialPendingPage);
+  const [pendingCursor, setPendingCursor] = useState<string | null>(null);
+  const [pendingPreviousCursors, setPendingPreviousCursors] = useState<Array<string | null>>([]);
+  const [pendingLoading, setPendingLoading] = useState(false);
+  const [pendingError, setPendingError] = useState<string | null>(null);
+  const [pendingRetryVersion, setPendingRetryVersion] = useState(0);
   const currentPersianDate = currentPersianDateInput();
   const [filters, setFilters] = useState({ searchBy: "PRODUCT" as "PRODUCT" | "ORDER_NUMBER" | "KIND", search: "", kind: "", fromYear: currentPersianDate.year, fromValue: "", toYear: currentPersianDate.year, toValue: "" });
   const [applied, setApplied] = useState({ searchBy: "PRODUCT" as "PRODUCT" | "ORDER_NUMBER" | "KIND", search: "", kind: "", from: "", to: "" });
@@ -1109,6 +1196,38 @@ function HistoryPanel({ pending, items, refreshVersion }: { pending: PendingInve
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [retryVersion, setRetryVersion] = useState(0);
+
+  useEffect(() => {
+    setPendingEntries(pending);
+    setPendingListPage(initialPendingPage);
+    setPendingCursor(null);
+    setPendingPreviousCursors([]);
+    setPendingError(null);
+    setPendingRetryVersion(0);
+  }, [pending, initialPendingPage, refreshVersion]);
+
+  useEffect(() => {
+    if (pendingCursor === null && pendingRetryVersion === 0) {
+      setPendingEntries(pending);
+      setPendingListPage(initialPendingPage);
+      setPendingLoading(false);
+      return;
+    }
+    let current = true;
+    setPendingLoading(true);
+    setPendingError(null);
+    const query: Record<string, string> = { limit: String(initialPendingPage.limit || 50) };
+    if (pendingCursor) query.cursor = pendingCursor;
+    void readPendingInventoryConsumption(query).then((result) => {
+      if (!current) return;
+      if (result.ok) {
+        setPendingEntries(result.data.data.consumptions);
+        setPendingListPage(result.data.meta.page);
+      } else setPendingError(resultError(result));
+      setPendingLoading(false);
+    });
+    return () => { current = false; };
+  }, [pendingCursor, pendingRetryVersion, initialPendingPage.limit, pending, refreshVersion]);
 
   useEffect(() => {
     let current = true;
@@ -1169,7 +1288,7 @@ function HistoryPanel({ pending, items, refreshVersion }: { pending: PendingInve
         <div className="inventory-actions"><button type="submit">اعمال فیلترها</button><button className="secondary-button" type="button" onClick={clearFilters}>پاک‌کردن فیلترها</button></div>
       </form>
       {error && <p className="form-error" role="alert">{error} <button type="button" disabled={loading} onClick={() => setRetryVersion((current) => current + 1)}>بارگذاری دوباره</button></p>}
-      <p className="inventory-table-hint">برای دیدن همه‌ی ستون‌ها، جدول را به طرفین بکشید.</p>
+      <p className="inventory-table-hint">برای دیدن همه‌ی ستون‌ها، جدول را به طرفین بکشید یا با کلیدهای چپ و راست جابه‌جا کنید.</p>
       <div className="inventory-table-wrap" role="region" aria-label="جدول گردش موجودی" tabIndex={0} aria-busy={loading}>
         <table className="inventory-table">
           <thead><tr><th scope="col">زمان تغییر</th><th scope="col">کالا</th><th scope="col">شماره‌ی سفارش</th><th scope="col">نوع تغییر</th><th scope="col">مقدار</th><th scope="col">تغییر ارزش موجودی (تومان)</th></tr></thead>
@@ -1192,8 +1311,24 @@ function HistoryPanel({ pending, items, refreshVersion }: { pending: PendingInve
       {!loading && !error && movements.length === 0 && <InventoryEmptyState title={hasFilters ? "تغییری با این فیلترها پیدا نشد." : "هنوز گردشی ثبت نشده است"} detail={hasFilters ? "جست‌وجو یا بازه‌ی زمانی را تغییر دهید، یا فیلترها را پاک کنید." : "ثبت موجودی آغازین، رسید خرید، شمارش نهایی و مصرف سفارش‌ها در این جدول سابقه ایجاد می‌کند. پیش‌نویس‌ها تغییری در موجودی نمی‌دهند."} {...(hasFilters ? { action: "نمایش همه‌ی گردش‌ها", onAction: clearFilters } : {})} />}
       <div className="inventory-actions inventory-history-pagination"><button className="secondary-button" type="button" disabled={loading || !!error || previousCursors.length === 0} onClick={() => { const previous = previousCursors[previousCursors.length - 1] ?? null; setPreviousCursors((current) => current.slice(0, -1)); setCursor(previous); }}>صفحه‌ی قبل</button><span>صفحه‌ی {previousCursors.length + 1}</span><button className="secondary-button" type="button" disabled={loading || !!error || !page.hasMore || !page.nextCursor} onClick={() => { if (!page.nextCursor) return; setPreviousCursors((current) => [...current, cursor]); setCursor(page.nextCursor); }}>صفحه‌ی بعد</button></div>
     </ManagerCard>
-    <ManagerCard title="سفارش‌های در انتظار کسر از موجودی" hint="هزینه‌ی سفارش تسویه‌شده فقط وقتی از موجودی کم می‌شود که همه‌ی مواد لازم موجود باشند.">
-      <ul className="inventory-list">{pending.map((entry) => <li key={entry.id}><div><strong>سفارش #{entry.orderNumber}</strong><small>ثبت در {new Date(entry.recognizedAt).toLocaleString("fa-IR-u-nu-latn")} · هزینه‌ی محاسبه‌شده {formatToman(entry.knownCogsAmount)}</small><small>{entry.isCostComplete ? "هزینه‌ی مواد کامل محاسبه شده است" : "هزینه‌ی مواد به‌طور کامل محاسبه نشده است"} · اقلام ناموجود: {entry.missingStockItemIds.length}</small></div></li>)}{pending.length === 0 && <li>سفارشی در انتظار کسر از موجودی نیست.</li>}</ul>
+    <ManagerCard title="وضعیت مصرف به تفکیک ماده" hint="هر جزء سفارش وضعیت مستقل دارد؛ خرید بعدی فقط کسریِ واجد شرایط را تکمیل می‌کند و مصرف پیش از شروع گردش دوباره تلاش نمی‌شود.">
+      {pendingError && <p className="form-error" role="alert">{pendingError} <button type="button" disabled={pendingLoading} onClick={() => setPendingRetryVersion((current) => current + 1)}>بارگذاری دوباره</button></p>}
+      {pendingLoading && <p role="status">در حال بارگذاری صفحه‌ی بعدی سفارش‌ها…</p>}
+      <ul className="inventory-list" aria-busy={pendingLoading}>{pendingEntries.map((entry) => <li key={entry.id}>
+        <div><strong>سفارش #{entry.orderNumber}</strong><small>زمان شناسایی هزینه: {new Date(entry.recognizedAt).toLocaleString("fa-IR", { timeZone: "Asia/Tehran", dateStyle: "short", timeStyle: "short" })} · هزینه‌ی محاسبه‌شده {formatToman(entry.knownCogsAmount)}</small>
+          {entry.isLegacy ? <p className="inventory-note">مصرف قدیمی؛ جزئیات ماده در دسترس نیست و این سفارش دوباره از موجودی کسر نمی‌شود.</p> : <ul className="inventory-component-status-list">{entry.components.map((component) => {
+            const statusLabels = { POSTED: "کسر کامل ثبت شد", PRE_TRACKING: "پیش از شروع گردش؛ بدون کسر", PENDING_SHORTAGE: "کسری در انتظار تأمین", PARTIALLY_POSTED: "بخشی کسر شد؛ کسری باقی است", RECONCILED: "با شمارش تطبیق داده شد", CANCELLED: "کسری پس از برگشت مالی لغو شد", REUSED_PRIOR_CYCLE: "مصرف قبلی در چرخه‌ی پیشین ثبت شده است" } as const;
+            const actionable = component.status === "PENDING_SHORTAGE" || component.status === "PARTIALLY_POSTED";
+            return <li key={component.id}><div><strong>{component.productName} · {component.stockItemName}</strong><small>نیاز: <bdi>{inventoryQuantity(component.requiredQuantity)}</bdi> {unitLabels[component.baseUnit as Unit]} · کسرشده: <bdi>{inventoryQuantity(component.deductedQuantity)}</bdi>{actionable && <> · باقی‌مانده: <bdi>{inventoryQuantity(component.outstandingQuantity)}</bdi></>}</small></div><span className={`inventory-status${actionable ? " inventory-status--warning" : component.status === "POSTED" || component.status === "RECONCILED" ? " inventory-status--success" : ""}`}>{statusLabels[component.status]}</span></li>;
+          })}{entry.components.length === 0 && <li className="inventory-empty">جزئیات جزءهای این مصرف در دسترس نیست.</li>}</ul>}
+          {!entry.isLegacy && <small>{entry.isCostComplete ? "هزینه‌ی مواد کامل محاسبه شده است" : "بهای تمام‌شده‌ی این سفارش کامل نیست"}</small>}
+        </div>
+      </li>)}{pendingEntries.length === 0 && <li>موردی برای پیگیری مصرف ثبت نشده است.</li>}</ul>
+      {(pendingListPage.hasMore || pendingPreviousCursors.length > 0) && <div className="inventory-actions inventory-history-pagination" aria-label="صفحه‌بندی سفارش‌های در انتظار کسر">
+        <button className="secondary-button" type="button" disabled={pendingLoading || !!pendingError || pendingPreviousCursors.length === 0} onClick={() => { const previous = pendingPreviousCursors[pendingPreviousCursors.length - 1] ?? null; setPendingPreviousCursors((current) => current.slice(0, -1)); setPendingCursor(previous); }}>صفحه‌ی قبل در فهرست مصرف</button>
+        <span>صفحه‌ی {pendingPreviousCursors.length + 1}</span>
+        <button className="secondary-button" type="button" disabled={pendingLoading || !!pendingError || !pendingListPage.hasMore || !pendingListPage.nextCursor} onClick={() => { if (!pendingListPage.nextCursor) return; setPendingPreviousCursors((current) => [...current, pendingCursor]); setPendingCursor(pendingListPage.nextCursor); }}>صفحه‌ی بعد در فهرست مصرف</button>
+      </div>}
     </ManagerCard>
   </div>;
 }
