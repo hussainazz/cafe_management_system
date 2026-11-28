@@ -45,6 +45,7 @@ import {
   ProductCostingPreviewResponseSchema,
   InventoryCountResponseSchema,
   InventoryCountsResponseSchema,
+  InventoryCountCandidatesResponseSchema,
   InventoryMovementResponseSchema,
   InventoryMovementsResponseSchema,
   PendingConsumptionsResponseSchema,
@@ -106,6 +107,7 @@ export type InventoryRecipe = z.infer<typeof RecipeResponseSchema>["data"];
 export type InventoryCount = z.infer<typeof InventoryCountResponseSchema>["data"];
 export type InventoryMovement = z.infer<typeof InventoryMovementsResponseSchema>["data"]["movements"][number];
 export type PendingInventoryConsumption = z.infer<typeof PendingConsumptionsResponseSchema>["data"]["consumptions"][number];
+export type InventoryCountCandidate = z.infer<typeof InventoryCountCandidatesResponseSchema>["data"]["candidates"][number];
 export type PosPersonnelProfile = PersonnelProfile;
 export type ProductCostingConfiguration = z.infer<typeof ProductCostingConfigurationResponseSchema>["data"];
 export type ProductCostingPreview = z.infer<typeof ProductCostingPreviewResponseSchema>["data"];
@@ -718,12 +720,19 @@ export async function readInventoryCounts(query: Partial<InventoryCountListQuery
 export const createInventoryCount = (body: unknown) => managerMutation("/admin/inventory/counts", "POST", body, InventoryCountResponseSchema, "اطلاعات شمارش موجودی دریافت نشد.");
 export const updateInventoryCount = (id: string, body: unknown) => managerMutation(`/admin/inventory/counts/${id}`, "PATCH", body, InventoryCountResponseSchema, "اطلاعات شمارش ویرایش‌شده دریافت نشد.");
 export const postInventoryCount = (id: string, body: unknown, key: string) => managerMutation(`/admin/inventory/counts/${id}/post`, "POST", body, InventoryCountResponseSchema, "نتیجه‌ی ثبت شمارش دریافت نشد.", key);
+export const readInventoryCountCandidates = (stockItemIds: string[]) => {
+  const query = new URLSearchParams({ stockItemIds: stockItemIds.join(",") });
+  return managerResponse(`/admin/inventory/count-candidates?${query}`, InventoryCountCandidatesResponseSchema, "سفارش‌های باز مرتبط با اقلام این شمارش دریافت نشد.");
+};
 
 export const readInventoryMovements = (filters: Record<string, string> = {}) => {
   const query = new URLSearchParams({ limit: "50", ...filters });
   return managerResponse(`/admin/inventory/movements?${query}`, InventoryMovementsResponseSchema, "فهرست تغییرهای موجودی دریافت نشد.");
 };
-export const readPendingInventoryConsumption = () => managerResponse("/admin/inventory/pending-consumption?limit=50", PendingConsumptionsResponseSchema, "فهرست سفارش‌های در انتظار کسر از موجودی دریافت نشد.");
+export const readPendingInventoryConsumption = (query: Record<string, string> = {}) => {
+  const params = new URLSearchParams({ limit: "50", ...query });
+  return managerResponse(`/admin/inventory/pending-consumption?${params}`, PendingConsumptionsResponseSchema, "فهرست سفارش‌های در انتظار کسر از موجودی دریافت نشد.");
+};
 export const readGrossProfitReport = (fromDate: string, toDate: string) => {
   const query = new URLSearchParams({ fromDate, toDate });
   return managerResponse(`/admin/reports/gross-profit?${query}`, GrossProfitReportResponseSchema, "گزارش سود ناخالص دریافت نشد.");
