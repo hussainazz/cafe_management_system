@@ -87,6 +87,36 @@ async function financialOrder(input: {
 }
 
 describe("Developer pricing experiments", () => {
+  it("rejects pricing comparisons and scenarios mixing legacy and current cost histories", async () => {
+    const manager = await login("DEVELOPER"); const staff = await login("STAFF");
+    const category = await app.prisma.category.create({ data: { name: `Epoch pricing ${randomUUID()}`, displayOrder: 1 } });
+    const coffee = await product(category.id, "Epoch coffee", 12_000);
+    const legacy = await financialOrder({ actorId: staff.user.id, managerId: manager.user.id, date: "2026-11-01", productId: coffee.id, productName: coffee.name, listedProductPrice: 10_000, productRevenue: 10_000, productCost: 4_000 });
+    await app.prisma.orderConsumption.updateMany({ where: { orderId: legacy.id }, data: { isLegacy: true } });
+    await financialOrder({ actorId: staff.user.id, managerId: manager.user.id, date: "2026-11-08", productId: coffee.id, productName: coffee.name, listedProductPrice: 12_000, productRevenue: 12_000, productCost: 5_000 });
+    const created = await app.inject({ method: "POST", url: "/api/v1/admin/pricing-experiments", cookies: manager.cookies, payload: {
+      name: "Cross-epoch pricing", effectiveAt: "2026-11-02T08:30:00.000Z", expectedEvaluationDays: 7, comparisonDays: 7,
+      targets: [{ targetKind: "PRODUCT", productId: coffee.id, previousPriceAmount: 10_000, proposedPriceAmount: 12_000 }],
+    } });
+    expect(created.statusCode, created.body).toBe(201);
+    const report = await app.inject({ method: "GET", url: `/api/v1/admin/pricing-experiments/${created.json().data.experiment.id}`, cookies: manager.cookies });
+    expect(report.statusCode, report.body).toBe(422);
+    expect(report.json().error.message).toBe("Pricing reports cannot combine legacy and current inventory cost periods.");
+    const scenario = await app.inject({ method: "POST", url: "/api/v1/admin/reports/pricing-experiments/simulate", cookies: manager.cookies, payload: {
+      fromDate: "2026-11-01", toDate: "2026-11-08", rules: [{ targetKind: "PRODUCT", productId: coffee.id, adjustmentAmount: 1_000 }],
+    } });
+    expect(scenario.statusCode, scenario.body).toBe(422);
+    await app.prisma.orderConsumption.updateMany({ data: { isLegacy: true } });
+    const legacyReport = await app.inject({ method: "GET", url: `/api/v1/admin/pricing-experiments/${created.json().data.experiment.id}`, cookies: manager.cookies });
+    expect(legacyReport.statusCode, legacyReport.body).toBe(200);
+    expect(legacyReport.json().data.dataQuality.flags).toEqual(expect.arrayContaining([expect.objectContaining({ code: "LEGACY_INVENTORY_PERIOD", severity: "WARNING" })]));
+    const legacyScenario = await app.inject({ method: "POST", url: "/api/v1/admin/reports/pricing-experiments/simulate", cookies: manager.cookies, payload: {
+      fromDate: "2026-11-01", toDate: "2026-11-08", rules: [{ targetKind: "PRODUCT", productId: coffee.id, adjustmentAmount: 1_000 }],
+    } });
+    expect(legacyScenario.statusCode, legacyScenario.body).toBe(200);
+    expect(legacyScenario.json().data.assumptions).toContain("بهای این شبیه‌سازی به دوره‌ی قدیم موجودی تعلق دارد و مبنای دوره‌ی جدید نیست.");
+  });
+
   it("associates real product and option price history, enforces Developer access, and simulates all policy types without catalog writes", async () => {
     const manager = await login("DEVELOPER"); const staff = await login("STAFF");
     const category = await app.prisma.category.create({ data: { name: `Scenario ${randomUUID()}`, displayOrder: 1 } });
