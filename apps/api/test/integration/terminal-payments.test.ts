@@ -4,6 +4,7 @@ import { buildApp } from "../../src/app.js";
 import { hashPassword } from "../../src/auth/password.js";
 import { env } from "../../src/config/env.js";
 import { claimMessage, intentMessage, resultMessage, timingMessage, signTerminalMessage, verifyTerminalMessage } from "../../src/modules/terminal-payments/terminal-signatures.js";
+import { Prisma } from "../../generated/prisma/client.js";
 import type { TerminalAttempt, TerminalClaim, TerminalResult } from "@cafe/contracts";
 
 const app = buildApp();
@@ -123,6 +124,47 @@ describe("Terminal reservations and evidence", () => {
     const paid = await app.inject({ method: "POST", url: `/api/v1/orders/${f.order.id}/record-settlement`, cookies: f.cookies, headers: { "idempotency-key": randomUUID() }, payload: { expectedVersion: order.version, allocationMode: "AMOUNT", amount: 10000, payments: [{ method: "CASH", amount: 10000 }] } });
     expect(paid.statusCode).toBe(201); expect(paid.json().data).toMatchObject({ state: "CLOSED", paymentStatus: "PAID" });
     expect(await app.prisma.cafeTable.findUnique({ where: { id: f.table.id } })).toMatchObject({ occupancyState: "AVAILABLE" });
+  });
+  it("waits for an inventory count review before reconciling a terminal attempt", async () => {
+    const f = await fixture();
+    const attempt = (await prepare(f)).json().data as TerminalAttempt;
+    await claim(attempt);
+    const recorded = (await evidence(attempt)).json().data as TerminalAttempt;
+    let enteredReviewLock!: () => void;
+    let releaseReviewLock!: () => void;
+    const reviewLockEntered = new Promise<void>((resolve) => { enteredReviewLock = resolve; });
+    const reviewMayFinish = new Promise<void>((resolve) => { releaseReviewLock = resolve; });
+    let lockHolderPid = 0;
+    const lockHolder = app.prisma.$transaction(async (tx) => {
+      const backend = await tx.$queryRaw<Array<{ pid: number }>>(Prisma.sql`SELECT pg_backend_pid() AS pid`);
+      lockHolderPid = backend[0]!.pid;
+      await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${"inventory-count-review"}::text))`);
+      enteredReviewLock();
+      await reviewMayFinish;
+    });
+    let released = false;
+    const release = () => { if (!released) { released = true; releaseReviewLock(); } };
+    await reviewLockEntered;
+    let resolvedBeforeCountReview = false;
+    const reconciliation = reconcile(f, recorded, true).then((response) => {
+      resolvedBeforeCountReview = true;
+      return response;
+    });
+    try {
+      await expect.poll(async () => {
+        const rows = await app.prisma.$queryRaw<Array<{ waiting: boolean }>>(Prisma.sql`SELECT EXISTS (SELECT 1 FROM pg_locks AS waiting WHERE waiting.locktype = 'advisory' AND waiting.granted = false AND ${lockHolderPid} = ANY(pg_blocking_pids(waiting.pid))) AS waiting`);
+        return rows[0]?.waiting ?? false;
+      }, { timeout: 2_000, interval: 10 }).toBe(true);
+      expect(resolvedBeforeCountReview).toBe(false);
+      expect(await app.prisma.paymentSettlement.count()).toBe(0);
+    } finally {
+      release();
+    }
+    await lockHolder;
+    const response = await reconciliation;
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json().data).toMatchObject({ status: "SUCCEEDED", settlementId: expect.any(String) });
+    expect(await app.prisma.paymentSettlement.count()).toBe(1);
   });
   it("rejects stale reconciliation, mismatched amounts and success before dispatch without posting money", async () => {
     const f = await fixture(); const a = (await prepare(f)).json().data as TerminalAttempt;
