@@ -7,6 +7,68 @@ feature scope for the inventory-costing phase. Product boundaries remain in
 `scope.md`; backend acceptance and sequence remain in `backend-backlog.md`;
 current progress remains in `../current-left.md`.
 
+## Approved increment — independent ingredient tracking, 27 November 2026
+
+This increment supersedes the earlier whole-order stock deduction and
+mandatory opening-balance-at-item-creation rules below. It keeps the existing
+recipe, purchase, valuation, order snapshot, payment, and report records and
+adds independent physical tracking boundaries for stock items.
+
+- Defining a stock item never initializes its balance. `trackingStartedAt` is
+  set only by a posted opening count; null means unknown stock and a posted
+  zero count is a verified zero. Recipes, reference purchase prices, and
+  theoretical costing remain available before a count.
+- `CafeSettings.inventoryActivatedAt` remains the permanent master switch and
+  global cutoff. Each stock item has its own opening-count boundary. Orders
+  before the current tracking epoch are never retried or backfilled. Existing
+  consumptions without component evidence are retained as legacy records and
+  are excluded from automated retry; no historical components or movements
+  are synthesized.
+- Fully paid orders create one component per order item and stock item, with
+  required, deducted, and outstanding quantities, the saved costing component,
+  payment recognition time, epoch, state, and count reconciliation. One
+  untracked or short component never blocks other components. A component's
+  uniqueness includes the order item as well as the consumption and stock
+  item, allowing different count boundaries inside one order cycle.
+- The application has no trustworthy physical-preparation timestamp. A
+  physical count therefore presents affected open/part-paid order items and
+  requires the Manager to identify those already reflected in the measured
+  balance. Their matching components become permanently count-absorbed and
+  cannot be deducted when payment arrives. Unselected items remain eligible
+  after payment. The workflow covers whole order-item quantities; staff must
+  coordinate counts around partial preparation because the POS does not
+  record prepared-unit quantities.
+- Short components retain their outstanding quantity. Later receipts retry
+  only the eligible remainder when the purchase's physical `receivedAt` is
+  later than the component's effective consumption time. Older or same-time
+  receipts do not silently clear a discrepancy. A posted physical count
+  absorbs outstanding shortages for its stock item. Parent consumption status
+  summarizes components and is never the retry gate.
+- Purchases for untracked items remain posted financial history and create no
+  balance or movement. Mixed invoices update only tracked ingredients.
+  Purchases received before an item's count are never added to that opening
+  balance. A receipt posted after a count is eligible only if its recorded
+  physical receipt time is after the count boundary.
+- A refund, settlement reversal, or logical deletion does not prove that
+  ingredients were returned. Posted consumption remains in stock history;
+  unresolved quantity is cancelled, and an explicit count or adjustment is
+  needed to record a real physical return. No automatic restoration may
+  duplicate stock or cross a later count boundary.
+- Cost recognition remains separate from stock eligibility. Saved theoretical
+  estimates can use configured reference prices; moving-average values are
+  actual only for components tracked at the consumption boundary. Reports
+  identify actual, estimated, incomplete, legacy, and per-ingredient coverage
+  rather than treating unknown quantities or costs as zero.
+- The additive migration preserves prior balances in
+  `legacy_inventory_balances`, clears the live balance and per-item tracking
+  start, marks old order-level consumptions as legacy, and starts a current
+  tracking epoch when the master inventory switch was already active. It does
+  not synthesize component or movement history; only a posted physical count
+  establishes a new per-item balance boundary.
+
+Implementation sequence and acceptance checks are tracked as P14 / Stage 20
+in `backend-backlog.md` and in the active checklist in `../current-left.md`.
+
 ## Purpose And Boundaries
 
 Add Manager-and-Developer stock, purchase, recipe, and physical-count
