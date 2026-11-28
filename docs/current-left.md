@@ -188,10 +188,17 @@ production migration, release, or physical stock activation.
   `e9123b3d55984054069fae06e509d83236d631e1e0db1bcc207890c69dc2310d`; the POS
   build ID matches and all payload hashes verify. It contains all 74 migrations
   and needs no migration application.
-- Left: validate fresh database and runtime rollback backups, upload and verify
-  staging, then activate and probe the release. Preserve the inventory-boundary
-  archives and production uploads; café-device acceptance remains a separate
-  follow-up.
+- [x] Capture pre-release PostgreSQL 17.11 backup
+  `/opt/cafe-menu-release-backups/cafe-db-before-cafe-inventory-20261128-446f0f2bf090.dump`
+  (479 archive entries; full decode passed; SHA-256
+  `b0035945d396675586401771d7e8bede2aba63f9b1c894b02318e0c90eacce7a`) and code
+  rollback bundle
+  `/opt/cafe-menu-release-backups/rollback-before-cafe-inventory-20261128-446f0f2bf090.tar.gz`
+  (374 entries; SHA-256
+  `f00bda891b7689f77ba3b1285ce95d004bbb8e51a0a3aad52ca6dc8e1426d7d8`).
+- Left: upload and verify staging, then activate and probe the release. Preserve
+  the inventory-boundary archives and production uploads; café-device acceptance
+  remains a separate follow-up.
 
 ## Local POS follow-up — recipe picker cleanup (26 November 2026)
 
