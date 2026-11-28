@@ -954,6 +954,7 @@ function CountPanel({ refreshVersion, initialStockItemId, onInitialCountStarted,
   const [countKind, setCountKind] = useState<"OPENING" | "PHYSICAL">("PHYSICAL");
   const [orderItemDecisions, setOrderItemDecisions] = useState<CountOrderItemDecisionDraft[]>([]);
   const [candidateRows, setCandidateRows] = useState<InventoryCountCandidate[]>([]);
+  const [preEpochOpenOrderCount, setPreEpochOpenOrderCount] = useState(0);
   const [candidateOpenStockItemIds, setCandidateOpenStockItemIds] = useState<string[]>([]);
   const [candidateLoading, setCandidateLoading] = useState(false);
   const [candidateError, setCandidateError] = useState<string | null>(null);
@@ -1003,12 +1004,14 @@ function CountPanel({ refreshVersion, initialStockItemId, onInitialCountStarted,
     const stockItemIds = candidateStockIdKey ? candidateStockIdKey.split(",") : [];
     if (!stockItemIds.length) {
       setCandidateRows([]);
+      setPreEpochOpenOrderCount(0);
       setCandidateError(null);
       setCandidateLoading(false);
       setLoadedCandidateStockIdKey("");
       return () => { current = false; };
     }
     setCandidateLoading(true);
+    setPreEpochOpenOrderCount(0);
     setCandidateError(null);
     setLoadedCandidateStockIdKey(null);
     void (async () => {
@@ -1024,6 +1027,7 @@ function CountPanel({ refreshVersion, initialStockItemId, onInitialCountStarted,
         } else {
           const rows = results.flatMap((result) => result.ok ? result.data.data.candidates : []);
           setCandidateRows(rows);
+          setPreEpochOpenOrderCount(Math.max(0, ...results.map((result) => result.ok ? result.data.data.preEpochOpenOrderCount ?? 0 : 0)));
           setOrderItemDecisions((saved) => {
             const existing = new Map(saved.map((entry) => [decisionKey(entry), entry]));
             const persisted = new Map((editingCount?.orderItemDecisions ?? []).map((entry) => [decisionKey(entry), entry]));
@@ -1121,6 +1125,7 @@ function CountPanel({ refreshVersion, initialStockItemId, onInitialCountStarted,
           </details>
         </div> : countSelection)}
         {candidateError && <p className="form-error inventory-count-candidate-error" role="alert"><strong>بازبینی سفارش‌های باز کامل نشد.</strong> {candidateErrorParts[0]}{candidateErrorParts[1] && <><br /><small>کد پیگیری: <bdi>{candidateErrorParts[1]}</bdi></small></>}<br /><span>مقدارهای واردشده در این فرم باقی مانده‌اند؛ تا پایان بازبینی، پیش‌نویس شمارش ذخیره نمی‌شود.</span> <button className="text-button" type="button" disabled={candidateLoading} aria-label="بارگذاری دوباره‌ی بازبینی سفارش‌ها" onClick={() => setCandidateRetry((current) => current + 1)}>دریافت دوباره‌ی فهرست سفارش‌ها</button></p>}
+        {!candidateLoading && !candidateError && loadedCandidateStockIdKey === candidateStockIdKey && preEpochOpenOrderCount > 0 && <p className="inventory-note" role="status">سفارش‌هایی که پیش از شروع دوره‌ی موجودی باز شده‌اند در این بازبینی نیستند و مصرفشان خودکار از موجودی کم نمی‌شود. اگر پس از شمارش آماده شدند، مواد مصرف‌شده را دوباره شمارش و ثبت کنید.</p>}
         {orderedLines.map((line) => {
           const item = activeItemsById.get(line.stockItemId);
           const unitLabel = item ? unitLabels[item.baseUnit as Unit] : "";
@@ -1163,10 +1168,10 @@ function CountPanel({ refreshVersion, initialStockItemId, onInitialCountStarted,
         <div className="inventory-actions"><button type="submit">اعمال فیلترها</button><button className="secondary-button" type="button" onClick={clearFilters}>پاک‌کردن فیلترها</button></div>
       </form>
       {pageError && <p className="form-error" role="alert">{pageError} <button type="button" onClick={() => setRetryVersion((current) => current + 1)}>بارگذاری دوباره</button></p>}
-      {pageLoading ? <p className="manager-empty" role="status">در حال بارگذاری شمارش‌ها…</p> : !pageError && <ul className="inventory-list">{counts.map((count) => <li key={count.id}><div><strong>{count.kind === "OPENING" ? "شمارش اولیه" : "شمارش فیزیکی"} · {count.status === "POSTED" ? "ثبت‌شده" : "پیش‌نویس"}</strong><small>{new Date(count.createdAt).toLocaleString("fa-IR-u-nu-latn")}</small><small>{count.lines.map((line) => { const item = items.find((entry) => entry.id === line.stockItemId); return `${item?.name ?? "کالا"}: ${line.observedQuantity}${line.differenceQuantity === null ? "" : ` (اختلاف ${line.differenceQuantity})`}`; }).join("، ")}</small>{(count.reconciledComponents?.length ?? 0) > 0 && <small>کسری سفارش‌های تطبیق‌شده: {count.reconciledComponents?.map((component) => `سفارش #${component.orderNumber} · ${component.productName} · ${component.quantity}`).join("، ")}</small>}{count.reason && <small>دلیل اختلاف: {count.reason}</small>}</div>
+      {pageLoading ? <p className="manager-empty" role="status">در حال بارگذاری شمارش‌ها…</p> : !pageError && <ul className="inventory-list">{counts.map((count) => <li key={count.id}><div><strong>{count.kind === "OPENING" ? "شمارش اولیه" : "شمارش فیزیکی"} · {count.status === "POSTED" ? "ثبت‌شده" : "پیش‌نویس"}</strong>{count.isLegacy ? <small>سابقه‌ی دوره‌ی قدیم موجودی{count.status === "DRAFT" ? "؛ دوباره بشمارید و ذخیره کنید. اگر ماده شمارش اولیه ندارد، ابتدا شمارش اولیه‌ی تازه ثبت کنید." : ""}</small> : null}<small>{new Date(count.createdAt).toLocaleString("fa-IR-u-nu-latn")}</small><small>{count.lines.map((line) => { const item = items.find((entry) => entry.id === line.stockItemId); return `${item?.name ?? "کالا"}: ${line.observedQuantity}${line.differenceQuantity === null ? "" : ` (اختلاف ${line.differenceQuantity})`}`; }).join("، ")}</small>{(count.reconciledComponents?.length ?? 0) > 0 && <small>کسری سفارش‌های تطبیق‌شده: {count.reconciledComponents?.map((component) => `سفارش #${component.orderNumber} · ${component.productName} · ${component.quantity}`).join("، ")}</small>}{count.reason && <small>دلیل اختلاف: {count.reason}</small>}</div>
         {count.status === "DRAFT" && <div className="inventory-count-actions">
           <button className="secondary-button" type="button" onClick={() => startEdit(count)}>ویرایش شمارش</button>
-          <button type="button" onClick={() => { const selectedCountedOrders = count.absorbedOrderItems.length; confirm({ title: "بررسی ثبت شمارش", detail: count.kind === "OPENING" ? "این مقدار، مرز آغاز گردش موجودی این ماده می‌شود. از این زمان به بعد، مصرف‌های واجد شرایط به‌طور خودکار از موجودی آن کم می‌شوند." : "مقدار و ارزش ثبت‌شده جایگزین موجودی فعلی می‌شود و کسری‌های باز همین مواد با این شمارش تطبیق داده می‌شوند.", summary: [...count.lines.map((line) => { const item = items.find((entry) => entry.id === line.stockItemId); return `${item?.name ?? "کالا"}: ${line.observedQuantity} ${unitLabels[(item?.baseUnit ?? "PIECE") as Unit]}، ارزش ${formatToman(line.observedValueAmount)}${line.differenceQuantity === null ? "" : `، اختلاف ${line.differenceQuantity}`}`; }), ...(selectedCountedOrders ? [`اقلام سفارش‌های باز که در شمارش لحاظ شده‌اند: ${inventoryNumber(selectedCountedOrders)}`, ...count.absorbedOrderItems.map((entry) => entry.orderNumber ? `سفارش #${entry.orderNumber} · ${entry.productName ?? "محصول"} · نیاز ${entry.quantity ?? "نامشخص"}` : `ردیف سفارش ${entry.orderItemId}`)] : [])], actionLabel: "ثبت شمارش در موجودی", run: () => { const key = `count:post:${count.id}`; return mutateAndReload(async () => { const result = await postInventoryCount(count.id, { expectedVersion: count.version }, keyFor(key)); if (result.ok) clearKey(key); return result; }); } }); }}>ثبت شمارش</button>
+          <button type="button" disabled={count.isLegacy} onClick={() => { const selectedCountedOrders = count.absorbedOrderItems.length; confirm({ title: "بررسی ثبت شمارش", detail: count.kind === "OPENING" ? "این مقدار، مرز آغاز گردش موجودی این ماده می‌شود. از این زمان به بعد، مصرف‌های واجد شرایط به‌طور خودکار از موجودی آن کم می‌شوند." : "مقدار و ارزش ثبت‌شده جایگزین موجودی فعلی می‌شود و کسری‌های باز همین مواد با این شمارش تطبیق داده می‌شوند.", summary: [...count.lines.map((line) => { const item = items.find((entry) => entry.id === line.stockItemId); return `${item?.name ?? "کالا"}: ${line.observedQuantity} ${unitLabels[(item?.baseUnit ?? "PIECE") as Unit]}، ارزش ${formatToman(line.observedValueAmount)}${line.differenceQuantity === null ? "" : `، اختلاف ${line.differenceQuantity}`}`; }), ...(selectedCountedOrders ? [`اقلام سفارش‌های باز که در شمارش لحاظ شده‌اند: ${inventoryNumber(selectedCountedOrders)}`, ...count.absorbedOrderItems.map((entry) => entry.orderNumber ? `سفارش #${entry.orderNumber} · ${entry.productName ?? "محصول"} · نیاز ${entry.quantity ?? "نامشخص"}` : `ردیف سفارش ${entry.orderItemId}`)] : [])], actionLabel: "ثبت شمارش در موجودی", run: () => { const key = `count:post:${count.id}`; return mutateAndReload(async () => { const result = await postInventoryCount(count.id, { expectedVersion: count.version }, keyFor(key)); if (result.ok) clearKey(key); return result; }); } }); }}>ثبت شمارش</button>
         </div>}
       </li>)}</ul>}
       {!pageLoading && !pageError && counts.length === 0 && <InventoryEmptyState title={hasFilters ? "شمارشی با این فیلترها پیدا نشد." : "هنوز شمارشی ثبت نشده است"} detail={hasFilters ? "فیلترها را پاک کنید تا پیش‌نویس‌ها و شمارش‌های ثبت‌شده را ببینید." : "از اقلام موجودی، شمارش اولیه‌ی هر ماده را شروع کنید یا یک شمارش فیزیکی برای مواد فعال بسازید."} action={hasFilters ? "نمایش همه‌ی شمارش‌ها" : "شروع شمارش اولیه"} onAction={() => { if (hasFilters) clearFilters(); else { setCountKind("OPENING"); countFormRef.current?.querySelector<HTMLInputElement | HTMLButtonElement>("input, button")?.focus(); } }} />}
@@ -1299,7 +1304,7 @@ function HistoryPanel({ pending, pendingPage: initialPendingPage, items, refresh
                 <td>{new Date(movement.occurredAt).toLocaleString("fa-IR", { timeZone: "Asia/Tehran", dateStyle: "short", timeStyle: "short" })}</td>
                 <td>{item?.name ?? "قلم بایگانی‌شده"}</td>
                 <td>{movement.orderNumber ? <bdi>#{movement.orderNumber}</bdi> : "—"}</td>
-                <td>{movementLabels[movement.kind] ?? movement.kind}</td>
+                <td>{movementLabels[movement.kind] ?? movement.kind}{movement.isLegacy ? <small className="inventory-cell-note">دوره‌ی قدیم موجودی</small> : null}</td>
                 <td><bdi>{inventoryQuantity(movement.quantityDelta)}</bdi> {item ? unitLabels[item.baseUnit as Unit] : ""}</td>
                 <td><bdi>{movement.valueDeltaAmount < 0 ? "−" : ""}{inventoryNumber(formatToman(Math.abs(movement.valueDeltaAmount)))}</bdi></td>
               </tr>;
