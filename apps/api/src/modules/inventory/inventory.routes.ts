@@ -16,6 +16,8 @@ import {
   InventoryCountResponseSchema,
   InventoryCountsResponseSchema,
   InventoryCountListQuerySchema,
+  InventoryCountCandidatesResponseSchema,
+  InventoryCountCandidatesQuerySchema,
   InventoryMovementQuerySchema,
   InventoryMovementResponseSchema,
   InventoryMovementsResponseSchema,
@@ -73,6 +75,7 @@ import {
   getProductCosting,
   listCounts,
   listInventoryMovements,
+  listInventoryCountCandidates,
   listPendingConsumptions,
   listPurchases,
   listRecipes,
@@ -159,6 +162,7 @@ export const inventoryRoutes: FastifyPluginAsync = async (app) => {
   app.post("/admin/products/:productId/costing/preview", { ...manager, preHandler: async (request: FastifyRequest) => { await requireInventoryRoute(request); if (request.authenticatedUser?.role === "CASHIER") { const { ApplicationError, ErrorCodes } = await import("../../errors/application-error.js"); throw new ApplicationError(403, ErrorCodes.FORBIDDEN, "Cashier accounts cannot inspect ingredient cost previews."); } }, schema: { tags: ["Manager inventory"], headers, params: zodToJsonSchema(ProductCostingPathSchema), body: zodToJsonSchema(ProductCostingPreviewRequestSchema), response: { 200: zodToJsonSchema(ProductCostingPreviewResponseSchema), ...errors } } }, async (request: any) => { const input = parsed(ProductCostingPreviewRequestSchema, request.body); return { data: await previewProductCosting(app.prisma, pathId(request.params), input.optionIds, input.quantity, input.weightGrams ?? null, input.channel), meta: meta(request) }; });
 
   app.get("/admin/inventory/counts", { ...manager, schema: { tags: ["Manager inventory"], headers, querystring: zodToJsonSchema(InventoryCountListQuerySchema), response: { 200: zodToJsonSchema(InventoryCountsResponseSchema), ...errors } } }, async (request: any) => { const query = parsed(InventoryCountListQuerySchema, request.query); const result = await listCounts(app.prisma, query); return { data: result, meta: meta(request) }; });
+  app.get("/admin/inventory/count-candidates", { ...manager, schema: { tags: ["Manager inventory"], summary: "List open order items that a count may already include", headers, querystring: { type: "object", properties: { stockItemIds: { type: "string", minLength: 36, maxLength: 3699, description: "Comma-separated stock item UUIDs; up to 100." } }, required: ["stockItemIds"], additionalProperties: false }, response: { 200: zodToJsonSchema(InventoryCountCandidatesResponseSchema), ...errors } } }, async (request: any) => ({ data: { candidates: await listInventoryCountCandidates(app.prisma, parsed(InventoryCountCandidatesQuerySchema, request.query).stockItemIds) }, meta: meta(request) }));
   app.post("/admin/inventory/counts", { ...manager, schema: { tags: ["Manager inventory"], headers, body: zodToJsonSchema(CreateInventoryCountRequestSchema), response: { 201: zodToJsonSchema(InventoryCountResponseSchema), ...errors } } }, async (request: any, reply) => { const data = await createCount(app.prisma, request.authenticatedUser!, parsed(CreateInventoryCountRequestSchema, request.body), request.id); reply.code(201); return { data, meta: meta(request) }; });
   app.patch("/admin/inventory/counts/:countId", { ...manager, schema: { tags: ["Manager inventory"], headers, params: zodToJsonSchema(InventoryCountPathSchema), body: zodToJsonSchema(UpdateInventoryCountRequestSchema), response: { 200: zodToJsonSchema(InventoryCountResponseSchema), ...errors } } }, async (request: any) => ({ data: await updateCount(app.prisma, request.authenticatedUser!, pathId(request.params), parsed(UpdateInventoryCountRequestSchema, request.body), request.id), meta: meta(request) }));
   app.post("/admin/inventory/counts/:countId/post", { ...manager, schema: { tags: ["Manager inventory"], headers: idempotencyHeaders, params: zodToJsonSchema(InventoryCountPathSchema), body: zodToJsonSchema(PostInventoryCountRequestSchema), response: { 200: zodToJsonSchema(InventoryCountResponseSchema), ...errors } } }, async (request: any) => { const input = parsed(PostInventoryCountRequestSchema, request.body); const key = request.headers["idempotency-key"] as string; return { data: await postInventoryCount(app.prisma, request.authenticatedUser!, pathId(request.params), input, key, request.id), meta: meta(request) }; });
