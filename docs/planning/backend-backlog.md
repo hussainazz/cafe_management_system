@@ -993,3 +993,50 @@ attribution, and packaging price-experiment targets retired.
 
 Left: authenticated local POS-browser review of the Settings price and
 category-independent order chooser, as recorded in `docs/current-left.md`.
+
+### P14 — Stage 20 Independent Ingredient Tracking And Component Consumption — Complete locally
+
+Approved 27 November 2026. This stage supersedes Stage 12's all-or-nothing
+whole-order stock deduction and stock-item creation opening balance. Preserve
+the existing order/payment and cost snapshots while moving inventory posting
+to independently tracked ingredient components.
+
+Acceptance criteria:
+
+- Stock-item definition does not establish physical quantity. Null tracking
+  start is unknown; explicit zero is a posted, audited opening count.
+- The permanent global turnover activation remains the master switch and
+  reporting epoch boundary. Each ingredient count has its own tracking
+  boundary; pre-count consumption can never be backfilled after a count.
+- Fully paid orders produce durable, idempotent per-order-item/per-stock-item
+  components, including tracking eligibility, epoch, required/deducted/
+  outstanding quantity, consumption and posting times, status, and count
+  reconciliation. Legacy whole-order rows remain readable and cannot retry.
+- Tracked components deduct independently and shortages retain only their
+  outstanding amount. Eligible later receipts retry that amount once; count
+  posting absorbs historical shortages. Untracked purchase lines are preserved
+  financially but do not establish balances or movements.
+- Physical counts expose affected outstanding order items; Manager decisions
+  prevent payment-after-count double deductions. Posting a count for one stock
+  item reconciles that item's components only.
+- Reversal, cancellation, and deletion do not manufacture returned stock.
+  Audit and movements distinguish consumed stock from a physical return.
+- Inventory DTOs, contracts, reports, POS stock/setup/count views, alerts, and
+  pending-consumption management distinguish unknown, tracked zero, shortage,
+  and incomplete/legacy values while preserving Manager-only cost boundaries.
+- Migrations are additive and retain history without synthetic movements.
+  A guarded current-epoch reset procedure is documented and is never run on
+  production by this implementation.
+- Integration coverage includes gradual activation, exact milk/coffee
+  boundary math, mixed recipes, partial shortage/retry/count absorption,
+  before/after-count purchases, payment-after-count, concurrent/replayed
+  writes, reversal, staff consumption, packaging/options/nested recipes,
+  historical snapshots, reports, and legacy migration behavior.
+- Measure posting, receipt retry, count reconciliation, pending list, and
+  bounded report performance. Record the results in
+  `docs/performance/inventory-costing-response-times.md`.
+- Complete an Impeccable review of the inventory management/counting UI and
+  apply the actionable accessibility, responsive, and operational UX fixes.
+
+Left: café-device workflow acceptance and any separately authorized
+production migration, release, data reset, or physical stock activation.
