@@ -8,7 +8,7 @@ import * as api from "../lib/api-client";
 vi.mock("../lib/api-client", () => ({
   archiveInventoryRecipe: vi.fn(), archiveInventoryStockItem: vi.fn(), createInventoryCount: vi.fn(),
   createInventoryPurchase: vi.fn(), previewProductCosting: vi.fn(), postInventoryCount: vi.fn(),
-  postInventoryPurchase: vi.fn(), readGrossProfitReport: vi.fn(), readInventoryCounts: vi.fn(),
+  postInventoryPurchase: vi.fn(), readGrossProfitReport: vi.fn(), readInventoryCounts: vi.fn(), readInventoryCountCandidates: vi.fn(),
   readInventoryMovements: vi.fn(), readInventoryPurchases: vi.fn(), readInventoryRecipes: vi.fn(),
   readInventoryStockItems: vi.fn(), readPendingInventoryConsumption: vi.fn(), readProductCosting: vi.fn(), readSalesChannelReport: vi.fn(), readSalesAnalyticsReport: vi.fn(),
   returnInventoryPurchase: vi.fn(), saveInventoryRecipe: vi.fn(), saveInventoryStockItem: vi.fn(),
@@ -17,12 +17,14 @@ vi.mock("../lib/api-client", () => ({
 
 const stock = {
   id: "stock-1", name: "قهوه", category: "مواد اولیه", baseUnit: "GRAM", isPackagingMaterial: false, isActive: true,
-  archivedAt: null, version: 1, conversions: [],
+  archivedAt: null, version: 1, conversions: [], lastVerifiedCountAt: "2026-10-13T08:00:00.000Z",
   balance: { quantityOnHand: "100", carryingValueAmount: 20_000, movingAverageCostPerBaseUnit: "200", trackingStartedAt: "2026-10-13T08:00:00.000Z" },
   createdAt: "2026-10-13T08:00:00.000Z", updatedAt: "2026-10-13T08:00:00.000Z",
 };
 const ok = (data: unknown) => ({ ok: true, data });
 const catalog = { categories: [], products: [], optionGroups: [], options: [] } as never;
+const emptyReportBasis = { actual: { netSalesAmount: 0, orderItemCount: 0 }, estimated: { netSalesAmount: 0, orderItemCount: 0 }, mixed: { netSalesAmount: 0, orderItemCount: 0 }, incomplete: { netSalesAmount: 0, orderItemCount: 0 }, legacy: { netSalesAmount: 0, orderItemCount: 0 } };
+const emptyReportInventoryCoverage = { trackingEpochStartedAt: null, periodStartsAfterTrackingEpoch: false, trackedStockItemCount: 0, untrackedStockItemCount: 0, totalActiveStockItemCount: 0, trackingCompletionPercent: null, legacyConsumptionCount: 0, legacyPendingConsumptionCount: 0, legacyOrderItemCount: 0, preTrackingComponentCount: 0, trackedComponentCount: 0, outstandingComponentCount: 0 };
 
 function list(data: unknown, key: string) { const page = { limit: 20, nextCursor: null, hasMore: false }; return ok({ data: { [key]: data, page }, meta: { requestId: "test", page } }); }
 
@@ -38,6 +40,7 @@ beforeEach(() => {
   vi.mocked(api.readInventoryPurchases).mockResolvedValue(list([], "purchases") as never);
   vi.mocked(api.readInventoryRecipes).mockResolvedValue(list([], "recipes") as never);
   vi.mocked(api.readInventoryCounts).mockResolvedValue(list([], "counts") as never);
+  vi.mocked(api.readInventoryCountCandidates).mockResolvedValue(ok({ data: { candidates: [] }, meta: { requestId: "test" } }) as never);
   vi.mocked(api.readInventoryMovements).mockResolvedValue(list([], "movements") as never);
   vi.mocked(api.readPendingInventoryConsumption).mockResolvedValue(list([], "consumptions") as never);
   vi.mocked(api.readGrossProfitReport).mockResolvedValue({ ok: false, error: { kind: "response", message: "گزارشی برای نمایش نیست" } } as never);
@@ -239,6 +242,27 @@ it("applies Persian order numbers and clears the query when the movement filter 
   await waitFor(() => expect(api.readInventoryMovements).toHaveBeenLastCalledWith({ limit: "20" }));
 });
 
+it("pages through older component shortages instead of stopping at the newest pending orders", async () => {
+  const pending = (id: string, orderNumber: string) => ({
+    id, orderId: `order-${id}`, orderNumber, recognizedAt: "2026-11-27T08:00:00.000Z", knownCogsAmount: 1_000,
+    isCostComplete: true, isLegacy: false, missingStockItemIds: [],
+    components: [{ id: `component-${id}`, orderItemId: `item-${id}`, stockItemId: stock.id, stockItemName: stock.name, baseUnit: "GRAM", productName: "قهوه", requiredQuantity: "10", deductedQuantity: "0", outstandingQuantity: "10", effectiveAt: "2026-11-27T08:00:00.000Z", processedAt: null, trackingEligible: true, status: "PENDING_SHORTAGE" }],
+  });
+  const firstPage = { limit: 50, nextCursor: "older-shortage-cursor", hasMore: true };
+  const lastPage = { limit: 50, nextCursor: null, hasMore: false };
+  vi.mocked(api.readPendingInventoryConsumption)
+    .mockResolvedValueOnce(ok({ data: { consumptions: [pending("newest", "9001")] }, meta: { requestId: "first", page: firstPage } }) as never)
+    .mockResolvedValueOnce(ok({ data: { consumptions: [pending("older", "8100")] }, meta: { requestId: "older", page: lastPage } }) as never);
+
+  render(<InventoryWorkspace catalog={catalog} />);
+  fireEvent.click(await screen.findByRole("button", { name: "گردش موجودی" }));
+  expect(await screen.findByText("سفارش #9001")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "صفحه‌ی بعد در فهرست مصرف" }));
+  expect(await screen.findByText("سفارش #8100")).toBeTruthy();
+  await waitFor(() => expect(api.readPendingInventoryConsumption).toHaveBeenLastCalledWith({ limit: "50", cursor: "older-shortage-cursor" }));
+  expect(screen.queryByText("سفارش #9001")).toBeNull();
+});
+
 it("takes a new operator from a missing purchase prerequisite to the stock form without writing data", async () => {
   render(<InventoryWorkspace catalog={catalog} />);
   await screen.findByText("ابتدا کالای خرید را تعریف کنید");
@@ -361,8 +385,9 @@ describe("InventoryWorkspace", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "شمارش شیر" }));
     fireEvent.change(screen.getByLabelText("مقدار گرم"), { target: { value: "80" } });
     fireEvent.change(screen.getByLabelText("دلیل اختلاف موجودی (برای کل شمارش)"), { target: { value: "کسری در شمارش فیزیکی" } });
+    await waitFor(() => expect((screen.getByRole("button", { name: "ایجاد پیش‌نویس شمارش" }) as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "ایجاد پیش‌نویس شمارش" }));
-    await waitFor(() => expect(api.createInventoryCount).toHaveBeenCalledWith({ lines: [{ stockItemId: stock.id, observedQuantity: "80", observedValueAmount: 20000 }], reason: "کسری در شمارش فیزیکی", kind: "PHYSICAL" }));
+    await waitFor(() => expect(api.createInventoryCount).toHaveBeenCalledWith({ lines: [{ stockItemId: stock.id, observedQuantity: "80", observedValueAmount: 20000 }], orderItemDecisions: [], reason: "کسری در شمارش فیزیکی", kind: "PHYSICAL" }));
   });
   it("blocks costing edits after a configuration read fails and allows a read retry", async () => {
     const costingCatalog = { products: [{ id: "product-1", name: "اسپرسو", pricingMode: "FIXED", isActive: true, archivedAt: null, optionGroups: [{ optionGroupId: "group-1", options: [{ optionId: "option-1" }] }] }], optionGroups: [{ id: "group-1", name: "اندازه", options: [{ id: "option-1", name: "دبل", isActive: true, archivedAt: null }] }], categories: [], options: [] } as never;
@@ -477,7 +502,7 @@ describe("InventoryWorkspace", () => {
     expect(api.saveInventoryStockItem).not.toHaveBeenCalled();
   });
 
-  it("allows a zero opening balance after removing a selected package from an untracked legacy item", async () => {
+  it("keeps an untracked item's physical balance unknown while editing its package setup", async () => {
     const legacy = {
       ...stock,
       isPackagingMaterial: true,
@@ -495,9 +520,9 @@ describe("InventoryWorkspace", () => {
     fireEvent.click(screen.getByRole("button", { name: "ذخیره تغییرات" }));
     await waitFor(() => expect(api.saveInventoryStockItem).toHaveBeenCalledWith(legacy.id, expect.objectContaining({
       isPackagingMaterial: true,
-      openingStock: { method: "PACKAGE_COUNT", packageCount: 0, looseQuantity: "0" },
       conversions: [],
     })));
+    expect(vi.mocked(api.saveInventoryStockItem).mock.calls.at(-1)?.[1]).not.toHaveProperty("openingStock");
   });
 
   it("moves the base-unit package selection with an editable untracked item's base unit", async () => {
@@ -558,9 +583,9 @@ describe("InventoryWorkspace", () => {
 
     await waitFor(() => expect(api.saveInventoryStockItem).toHaveBeenCalledWith(null, expect.objectContaining({
       name: "قهوه تازه", baseUnit: "GRAM", referencePurchase: { conversionLabel: "بسته", packageQuantity: "1", priceAmount: 50000 },
-      openingStock: { method: "PACKAGE_COUNT", packageCount: 0, looseQuantity: "0" },
       conversions: [{ label: "بسته", baseQuantityPerPack: "250.125", isActive: true }],
     })));
+    expect(vi.mocked(api.saveInventoryStockItem).mock.calls.at(-1)?.[1]).not.toHaveProperty("openingStock");
   });
 
   it("saves the packaging-material classification when creating a stock item", async () => {
@@ -575,48 +600,81 @@ describe("InventoryWorkspace", () => {
     await waitFor(() => expect(api.saveInventoryStockItem).toHaveBeenCalledWith(null, expect.objectContaining({ name: "لیوان کاغذی", isPackagingMaterial: true, referencePurchase: { conversionLabel: "PIECE", packageQuantity: "50", priceAmount: 100000 } })));
   });
 
-  it("preserves opening quantity when switching between package and direct entry", async () => {
+  it("does not expose a physical opening quantity in the stock definition form", async () => {
     render(<InventoryWorkspace catalog={catalog} />);
     fireEvent.click(await screen.findByRole("button", { name: "اقلام موجودی" }));
     fireEvent.change(screen.getByLabelText("نام کالا"), { target: { value: "پودر هات چاکلت" } });
+    fireEvent.change(screen.getByLabelText("نام واحد خرید"), { target: { value: "کیسه" } });
+    fireEvent.change(screen.getByLabelText("معادل یک واحد به گرم"), { target: { value: "1000" } });
+    fireEvent.change(screen.getByLabelText("واحد بسته"), { target: { value: "کیسه" } });
     fireEvent.change(screen.getByLabelText("مقدار هر بسته"), { target: { value: "2" } });
     fireEvent.change(screen.getByLabelText("قیمت هر بسته (تومان)"), { target: { value: "400000" } });
-    fireEvent.change(screen.getByLabelText("تعداد بسته‌های کامل"), { target: { value: "3" } });
-    fireEvent.change(screen.getByLabelText("مقدار باز (گرم)"), { target: { value: "300" } });
-    expect(screen.getByText("هزینه‌ی هر گرم").parentElement?.textContent).toContain("۲۰۰");
-    expect(screen.getByText("موجودی کل (گرم)").parentElement?.textContent).toContain("۶٬۳۰۰");
-    expect(screen.getByText("ارزش موجودی برآوردی").parentElement?.textContent).toContain("۱,۲۶۰,۰۰۰");
-
-    fireEvent.change(screen.getByLabelText("روش ثبت موجودی"), { target: { value: "TOTAL_QUANTITY" } });
-    expect((screen.getByLabelText("مقدار کل (گرم)") as HTMLInputElement).value).toBe("6,300");
-    fireEvent.change(screen.getByLabelText("روش ثبت موجودی"), { target: { value: "PACKAGE_COUNT" } });
-    expect((screen.getByLabelText("تعداد بسته‌های کامل") as HTMLInputElement).value).toBe("3");
-    expect((screen.getByLabelText("مقدار باز (گرم)") as HTMLInputElement).value).toBe("300");
+    expect(screen.queryByLabelText("روش ثبت موجودی")).toBeNull();
+    expect(screen.queryByLabelText("تعداد بسته‌های کامل")).toBeNull();
+    expect(screen.queryByLabelText("مقدار کل (گرم)")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "ثبت کالا" }));
-    await waitFor(() => expect(api.saveInventoryStockItem).toHaveBeenCalledWith(null, expect.objectContaining({
-      openingStock: { method: "PACKAGE_COUNT", packageCount: 3, looseQuantity: "300" },
-    })));
+    await waitFor(() => expect(api.saveInventoryStockItem).toHaveBeenCalledWith(null, expect.objectContaining({ name: "پودر هات چاکلت", referencePurchase: { conversionLabel: "کیسه", packageQuantity: "2", priceAmount: 400000 } })));
+    expect(vi.mocked(api.saveInventoryStockItem).mock.calls.at(-1)?.[1]).not.toHaveProperty("openingStock");
   });
 
-  it("preserves a large direct total when its derived package count would exceed the safe integer range", async () => {
+  it("starts a single ingredient's opening count from the stock list", async () => {
+    const unknownStock = { ...stock, balance: { quantityOnHand: null, carryingValueAmount: null, movingAverageCostPerBaseUnit: null, trackingStartedAt: null }, lastVerifiedCountAt: null };
+    vi.mocked(api.readInventoryStockItems).mockResolvedValue(list([unknownStock], "stockItems") as never);
     render(<InventoryWorkspace catalog={catalog} />);
     fireEvent.click(await screen.findByRole("button", { name: "اقلام موجودی" }));
-    fireEvent.change(screen.getByLabelText("نام کالا"), { target: { value: "ریز بسته" } });
-    fireEvent.change(screen.getByLabelText("نام واحد خرید"), { target: { value: "ریز" } });
-    fireEvent.change(screen.getByLabelText("معادل یک واحد به گرم"), { target: { value: "0.000001" } });
-    fireEvent.change(screen.getByLabelText("واحد بسته"), { target: { value: "ریز" } });
-    fireEvent.change(screen.getByLabelText("مقدار هر بسته"), { target: { value: "1" } });
-    fireEvent.change(screen.getByLabelText("قیمت هر بسته (تومان)"), { target: { value: "0" } });
-    fireEvent.change(screen.getByLabelText("روش ثبت موجودی"), { target: { value: "TOTAL_QUANTITY" } });
-    fireEvent.change(screen.getByLabelText("مقدار کل (گرم)"), { target: { value: "10000000000" } });
-    fireEvent.change(screen.getByLabelText("روش ثبت موجودی"), { target: { value: "PACKAGE_COUNT" } });
-    expect((screen.getByLabelText("تعداد بسته‌های کامل") as HTMLInputElement).value).toBe("0");
-    expect((screen.getByLabelText("مقدار باز (گرم)") as HTMLInputElement).value).toBe("10,000,000,000");
-    fireEvent.click(screen.getByRole("button", { name: "ثبت کالا" }));
-    await waitFor(() => expect(api.saveInventoryStockItem).toHaveBeenCalledWith(null, expect.objectContaining({
-      openingStock: { method: "PACKAGE_COUNT", packageCount: 0, looseQuantity: "10000000000" },
-    })));
+    expect(screen.getByRole("row", { name: /شمارش اولیه انجام نشده/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: `شمارش ماده‌ی بعدی: ${unknownStock.name}` }));
+    expect(await screen.findByText("شمارش اولیه و شروع پیگیری موجودی")).toBeTruthy();
+    expect(screen.getByText(/پیگیری موجودی هر ماده از مقدار مشاهده‌شده‌ی همان ماده شروع می‌شود/)).toBeTruthy();
+    expect(screen.getByRole("group", { name: unknownStock.name })).toBeTruthy();
+    expect(screen.getByText("افزودن ماده‌ی دیگر به همین پیش‌نویس")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("مقدار گرم"), { target: { value: "0" } });
+    fireEvent.change(screen.getByLabelText("ارزش موجودی (تومان)"), { target: { value: "0" } });
+    await waitFor(() => expect((screen.getByRole("button", { name: "ایجاد پیش‌نویس شمارش" }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "ایجاد پیش‌نویس شمارش" }));
+    await waitFor(() => expect(api.createInventoryCount).toHaveBeenCalledWith({ kind: "OPENING", lines: [{ stockItemId: unknownStock.id, observedQuantity: "0", observedValueAmount: 0 }], orderItemDecisions: [] }));
+  });
+
+  it("keeps the count task first and loads history only after the operator opens it", async () => {
+    vi.mocked(api.readInventoryStockItems).mockResolvedValue(list([stock], "stockItems") as never);
+    vi.mocked(api.readInventoryCounts).mockResolvedValue(list([{
+      id: "count-reconciled", kind: "PHYSICAL", status: "POSTED", version: 2, reason: "شمارش دوره‌ای",
+      createdAt: "2026-11-27T10:00:00.000Z", measuredAt: "2026-11-27T09:00:00.000Z", postedAt: "2026-11-27T10:00:00.000Z",
+      absorbedOrderItems: [], orderItemDecisions: [],
+      reconciledComponents: [{ orderItemId: "order-item-1", stockItemId: stock.id, productName: "لاته", orderNumber: "۲۰۵", quantity: "10", reconciledAt: "2026-11-27T10:00:00.000Z" }],
+      lines: [{ stockItemId: stock.id, observedQuantity: "90", observedValueAmount: 18_000, expectedQuantity: "100", differenceQuantity: "-10", expectedValueAmount: 20_000, differenceValueAmount: -2_000 }],
+    }], "counts") as never);
+    render(<InventoryWorkspace catalog={catalog} />);
+    fireEvent.click(await screen.findByRole("button", { name: "شمارش انبار" }));
+    expect(await screen.findByText("شمارش فیزیکی موجودی")).toBeTruthy();
+    expect(screen.getByText("پیش‌نویس و شمارش‌های ثبت‌شده")).toBeTruthy();
+    expect(api.readInventoryCounts).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("پیش‌نویس و شمارش‌های ثبت‌شده"));
+    await waitFor(() => expect(api.readInventoryCounts).toHaveBeenCalledWith(expect.objectContaining({ limit: 20 })));
+    expect(await screen.findByText(/کسری سفارش‌های تطبیق‌شده: سفارش #۲۰۵ · لاته · 10/)).toBeTruthy();
+  });
+
+  it("explains an incomplete-order review failure, preserves values, and allows retry", async () => {
+    const unknownStock = { ...stock, balance: { quantityOnHand: null, carryingValueAmount: null, movingAverageCostPerBaseUnit: null, trackingStartedAt: null }, lastVerifiedCountAt: null };
+    vi.mocked(api.readInventoryStockItems).mockResolvedValue(list([unknownStock], "stockItems") as never);
+    vi.mocked(api.readInventoryCountCandidates)
+      .mockResolvedValueOnce({ ok: false, error: { kind: "response", code: "INVALID_STATE", message: "An open order has incomplete ingredient requirements. Complete its recipe or close the order before counting.", requestId: "count-review-123" } } as never);
+    render(<InventoryWorkspace catalog={catalog} />);
+    fireEvent.click(await screen.findByRole("button", { name: "اقلام موجودی" }));
+    fireEvent.click(screen.getByRole("button", { name: `ثبت شمارش اولیه` }));
+    const countQuantity = await screen.findByLabelText("مقدار گرم");
+    fireEvent.change(countQuantity, { target: { value: "0" } });
+    fireEvent.change(screen.getByLabelText("ارزش موجودی (تومان)"), { target: { value: "0" } });
+    expect(await screen.findByText("یک یا چند سفارش باز دستور تهیه‌ی کامل ندارند. دستور را کامل کنید یا سفارش را ببندید، سپس بررسی شمارش را دوباره انجام دهید.")).toBeTruthy();
+    expect(screen.getByText("count-review-123").tagName).toBe("BDI");
+    expect(screen.getByText(/کد پیگیری/).tagName).toBe("SMALL");
+    expect(screen.getByText(/مقدارهای واردشده در این فرم باقی مانده‌اند/)).toBeTruthy();
+    expect(countQuantity).toHaveProperty("value", "0");
+    expect((screen.getByRole("button", { name: "ایجاد پیش‌نویس شمارش" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "بارگذاری دوباره‌ی بازبینی سفارش‌ها" }));
+    await waitFor(() => expect((screen.getByRole("button", { name: "ایجاد پیش‌نویس شمارش" }) as HTMLButtonElement).disabled).toBe(false));
+    expect(countQuantity).toHaveProperty("value", "0");
   });
 
   it("loads and updates an existing packaging-material classification", async () => {
@@ -653,7 +711,7 @@ describe("InventoryWorkspace", () => {
     fireEvent.click(await screen.findByRole("button", { name: "خریدها" }));
 
     await screen.findByText("تأمین‌کننده");
-    fireEvent.click(screen.getByRole("button", { name: "ثبت رسید در موجودی" }));
+    fireEvent.click(screen.getByRole("button", { name: "ثبت رسید خرید" }));
     const dialog = screen.getByRole("alertdialog", { name: "بررسی رسید خرید" });
     expect(dialog.textContent).toContain("50 گرم");
     expect(dialog.textContent).toContain("12,000");
@@ -661,33 +719,39 @@ describe("InventoryWorkspace", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "بازگشت" }));
     expect(api.postInventoryPurchase).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: "ثبت رسید در موجودی" }));
-    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "ثبت رسید در موجودی" }));
+    fireEvent.click(screen.getByRole("button", { name: "ثبت رسید خرید" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "ثبت رسید خرید" }));
     await waitFor(() => expect(api.postInventoryPurchase).toHaveBeenCalledWith("purchase-1", 1, expect.any(String)));
   });
 
-  it("reviews the count and absorbed order, then refreshes quantities after posting", async () => {
-    const draft = { id: "count-1", kind: "PHYSICAL", status: "DRAFT", version: 2, lines: [{ stockItemId: stock.id, observedQuantity: "99.5", observedValueAmount: 19_900, differenceQuantity: "-0.5" }] };
-    const waiting = { id: "pending-1", orderNumber: "42", knownCogsAmount: 405, recognizedAt: "2026-10-13T08:00:00.000Z", isCostComplete: true, missingStockItemIds: [] };
+  it("saves order-item and ingredient count absorption, reviews it, then posts the count", async () => {
+    const candidate = { orderItemId: "order-item-1", orderId: "order-1", orderNumber: "42", stockItemId: stock.id, productName: "اسپرسو", quantity: 1, requiredQuantity: "10", orderCreatedAt: "2026-10-13T08:00:00.000Z", paymentStatus: "PARTIALLY_PAID", alreadyAbsorbed: false };
+    const draft = { id: "count-1", kind: "PHYSICAL", status: "DRAFT", version: 1, absorbedOrderItems: [{ orderItemId: candidate.orderItemId, stockItemId: stock.id, orderNumber: candidate.orderNumber, productName: candidate.productName, quantity: candidate.requiredQuantity }], orderItemDecisions: [{ orderItemId: candidate.orderItemId, stockItemId: stock.id, includedInCount: true, orderNumber: candidate.orderNumber, productName: candidate.productName, quantity: candidate.requiredQuantity }], lines: [{ stockItemId: stock.id, observedQuantity: "99.5", observedValueAmount: 19_900, differenceQuantity: "-0.5" }] };
     vi.mocked(api.readInventoryStockItems).mockResolvedValue(list([stock], "stockItems") as never);
-    vi.mocked(api.readInventoryCounts).mockResolvedValue(list([draft], "counts") as never);
-    vi.mocked(api.readPendingInventoryConsumption).mockResolvedValue(list([waiting], "consumptions") as never);
+    vi.mocked(api.readInventoryCounts).mockResolvedValue(list([], "counts") as never);
+    vi.mocked(api.readInventoryCountCandidates).mockResolvedValue(ok({ data: { candidates: [candidate] }, meta: { requestId: "test" } }) as never);
+    vi.mocked(api.createInventoryCount).mockResolvedValue(ok(draft) as never);
     vi.mocked(api.postInventoryCount).mockResolvedValue(ok({ ...draft, status: "POSTED" }) as never);
     render(<InventoryWorkspace catalog={catalog} />);
     fireEvent.click(await screen.findByRole("button", { name: "شمارش انبار" }));
-    fireEvent.click(await screen.findByRole("checkbox", { name: /سفارش 42/ }));
-    fireEvent.click(screen.getByRole("button", { name: "ثبت شمارش" }));
-
-    const dialog = screen.getByRole("alertdialog", { name: "بررسی ثبت شمارش" });
+    fireEvent.click(await screen.findByRole("radio", { name: "مصرف در مقدار شمارش‌شده لحاظ شده" }));
+    fireEvent.change(screen.getByLabelText("مقدار گرم"), { target: { value: "99.5" } });
+    fireEvent.change(screen.getByLabelText("ارزش موجودی (تومان)"), { target: { value: "19900" } });
+    fireEvent.change(screen.getByLabelText("دلیل اختلاف موجودی (برای کل شمارش)"), { target: { value: "اصلاح شمارش" } });
+    vi.mocked(api.readInventoryCounts).mockResolvedValue(list([draft], "counts") as never);
+    fireEvent.click(screen.getByRole("button", { name: "ایجاد پیش‌نویس شمارش" }));
+    await waitFor(() => expect(api.createInventoryCount).toHaveBeenCalledWith({ lines: [{ stockItemId: stock.id, observedQuantity: "99.5", observedValueAmount: 19900 }], orderItemDecisions: [{ orderItemId: candidate.orderItemId, stockItemId: stock.id, includedInCount: true }], reason: "اصلاح شمارش", kind: "PHYSICAL" }));
+    fireEvent.click(await screen.findByRole("button", { name: "ثبت شمارش" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "بررسی ثبت شمارش" });
     expect(dialog.textContent).toContain("اختلاف -0.5");
-    expect(dialog.textContent).toContain("42");
-    expect(api.postInventoryCount).not.toHaveBeenCalled();
+    expect(dialog.textContent).toContain("سفارش #42");
+    expect(dialog.textContent).toContain("اسپرسو");
     expect(screen.getByLabelText("مقدار گرم")).toHaveProperty("value", "100");
     const updatedStock = { ...stock, balance: { ...stock.balance, quantityOnHand: "99.5", carryingValueAmount: 19_900 } };
     vi.mocked(api.readInventoryStockItems).mockResolvedValue(list([updatedStock], "stockItems") as never);
     vi.mocked(api.readInventoryCounts).mockResolvedValue(list([{ ...draft, status: "POSTED" }], "counts") as never);
     fireEvent.click(within(dialog).getByRole("button", { name: "ثبت شمارش در موجودی" }));
-    await waitFor(() => expect(api.postInventoryCount).toHaveBeenCalledWith("count-1", { expectedVersion: 2, absorbedOrderConsumptionIds: ["pending-1"] }, expect.any(String)));
+    await waitFor(() => expect(api.postInventoryCount).toHaveBeenCalledWith("count-1", { expectedVersion: 1 }, expect.any(String)));
     await screen.findByText("شمارش فیزیکی · ثبت‌شده");
     const countRow = within(screen.getByRole("group", { name: stock.name }));
     expect(countRow.getByText("۹۹٫۵")).toBeTruthy();
@@ -996,15 +1060,17 @@ describe("InventoryWorkspace", () => {
     fireEvent.change(screen.getByLabelText("مقدار گرم"), { target: { value: "99.5" } });
     fireEvent.change(screen.getByLabelText("ارزش موجودی (تومان)"), { target: { value: "19900" } });
     fireEvent.change(screen.getByLabelText("دلیل اختلاف موجودی (برای کل شمارش)"), { target: { value: "اصلاح شمارش" } });
+    await waitFor(() => expect((screen.getByRole("button", { name: "ایجاد پیش‌نویس شمارش" }) as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "ایجاد پیش‌نویس شمارش" }));
 
-    await waitFor(() => expect(api.createInventoryCount).toHaveBeenCalledWith({ lines: [{ stockItemId: stock.id, observedQuantity: "99.5", observedValueAmount: 19900 }], reason: "اصلاح شمارش", kind: "PHYSICAL" }));
+    await waitFor(() => expect(api.createInventoryCount).toHaveBeenCalledWith({ lines: [{ stockItemId: stock.id, observedQuantity: "99.5", observedValueAmount: 19900 }], orderItemDecisions: [], reason: "اصلاح شمارش", kind: "PHYSICAL" }));
   });
 });
 
 it("shows gross profit before turnover activation even when stock consumption is unavailable", async () => {
   vi.mocked(api.readGrossProfitReport).mockResolvedValue(ok({
     data: {
+      costBasis: emptyReportBasis, inventoryCoverage: emptyReportInventoryCoverage,
       totals: { netSalesAmount: 10000, knownCogsAmount: 200, theoreticalCogsAmount: 200, grossProfitAmount: 9800, grossMarginPercent: "98.00" },
       products: [{ productId: "product-1", productName: "اسپرسو", soldQuantity: 1, soldWeightGrams: 0, netSalesAmount: 10000, completeCostRevenueAmount: 10000, incompleteCostRevenueAmount: 0, coveragePercent: "100.00", incompleteCostRevenueOfTotalSalesPercent: "0.00", incompleteCostRevenueSharePercent: null, knownCogsAmount: 200, theoreticalCogsAmount: 200, grossProfitAmount: 9800, grossMarginPercent: "98.00", completeOrderItemCount: 1, incompleteOrderItemCount: 0 }],
       costCoverage: { totalEligibleNetSalesAmount: 10000, completeCostRevenueAmount: 10000, incompleteCostRevenueAmount: 0, coveragePercent: "100.00", incompleteCoveragePercent: "0.00", completeOrderItemCount: 1, incompleteOrderItemCount: 0, channels: [{ channel: "TABLE", netSalesAmount: 0, completeCostRevenueAmount: 0, incompleteCostRevenueAmount: 0, coveragePercent: null, completeOrderItemCount: 0, incompleteOrderItemCount: 0 }, { channel: "TAKEAWAY", netSalesAmount: 10000, completeCostRevenueAmount: 10000, incompleteCostRevenueAmount: 0, coveragePercent: "100.00", completeOrderItemCount: 1, incompleteOrderItemCount: 0 }] }, pendingConsumptionCount: 0,
@@ -1017,12 +1083,13 @@ it("shows gross profit before turnover activation even when stock consumption is
   await screen.findByText("برای این بازه در دسترس نیست");
   expect(screen.getAllByText("۹,۸۰۰").length).toBeGreaterThan(0);
   expect(screen.getAllByText("۹۸.۰۰٪").length).toBeGreaterThan(0);
-  expect(screen.getByText(/تا فعال‌سازی گردش موجودی/)).toBeTruthy();
+  expect(screen.getByText(/تا فعال‌سازی کسر مواد/)).toBeTruthy();
 });
 
 it("opens the current costing setup for a product from its historical priority row", async () => {
   vi.mocked(api.readGrossProfitReport).mockResolvedValue(ok({
     data: {
+      costBasis: emptyReportBasis, inventoryCoverage: emptyReportInventoryCoverage,
       totals: { netSalesAmount: 10000, theoreticalCogsAmount: null, knownCogsAmount: 0, grossProfitAmount: null, grossMarginPercent: null },
       products: [{ productId: "product-1", productName: "اسپرسو", channel: "TABLE", soldQuantity: 1, soldWeightGrams: 0, netSalesAmount: 10000, completeCostRevenueAmount: 0, incompleteCostRevenueAmount: 10000, coveragePercent: "0.00", incompleteCostRevenueOfTotalSalesPercent: "100.00", incompleteCostRevenueSharePercent: "100.00", theoreticalCogsAmount: null, knownCogsAmount: 0, grossProfitAmount: null, grossMarginPercent: null, completeOrderItemCount: 0, incompleteOrderItemCount: 1 }],
       costCoverage: { totalEligibleNetSalesAmount: 10000, completeCostRevenueAmount: 0, incompleteCostRevenueAmount: 10000, coveragePercent: "0.00", incompleteCoveragePercent: "100.00", completeOrderItemCount: 0, incompleteOrderItemCount: 1, channels: [{ channel: "TABLE", netSalesAmount: 10000, completeCostRevenueAmount: 0, incompleteCostRevenueAmount: 10000, coveragePercent: "0.00", completeOrderItemCount: 0, incompleteOrderItemCount: 1 }, { channel: "TAKEAWAY", netSalesAmount: 0, completeCostRevenueAmount: 0, incompleteCostRevenueAmount: 0, coveragePercent: null, completeOrderItemCount: 0, incompleteOrderItemCount: 0 }] },
@@ -1044,6 +1111,7 @@ it("does not offer current-cost inspection for an archived historical product", 
   const historicalCatalog = { categories: [], products: [archivedProduct, activeProduct], optionGroups: [], options: [] } as never;
   vi.mocked(api.readGrossProfitReport).mockResolvedValue(ok({
     data: {
+      costBasis: emptyReportBasis, inventoryCoverage: emptyReportInventoryCoverage,
       totals: { netSalesAmount: 15000, theoreticalCogsAmount: null, knownCogsAmount: 0, grossProfitAmount: null, grossMarginPercent: null },
       products: [
         { productId: archivedProduct.id, productName: archivedProduct.name, channel: "TABLE", soldQuantity: 1, soldWeightGrams: 0, netSalesAmount: 10000, completeCostRevenueAmount: 0, incompleteCostRevenueAmount: 10000, coveragePercent: "0.00", incompleteCostRevenueOfTotalSalesPercent: "66.67", incompleteCostRevenueSharePercent: "66.67", theoreticalCogsAmount: null, knownCogsAmount: 0, grossProfitAmount: null, grossMarginPercent: null, completeOrderItemCount: 0, incompleteOrderItemCount: 1 },
@@ -1075,7 +1143,7 @@ it("does not offer current-cost inspection for an archived historical product", 
 it("omits the disabled turnover notice after activation while keeping purchase entry available", async () => {
   render(<InventoryWorkspace catalog={catalog} turnoverEnabled />);
   await screen.findByRole("heading", { name: "پیش‌نویس خرید" });
-  expect(screen.queryByText(/تا فعال‌سازی گردش موجودی/)).toBeNull();
+  expect(screen.queryByText(/تا فعال‌سازی کسر مواد/)).toBeNull();
 });
 
 
@@ -1147,7 +1215,18 @@ it("blocks duplicate packaging rows without saving recipes or configuration", as
 });
 it("shows dine-in and takeaway margins for the same product as distinct rows", async () => {
   const row = { productId: "product-1", productName: "اسپرسو", soldQuantity: 1, soldWeightGrams: 0, netSalesAmount: 10000, completeCostRevenueAmount: 10000, incompleteCostRevenueAmount: 0, coveragePercent: "100.00", incompleteCostRevenueOfTotalSalesPercent: "0.00", incompleteCostRevenueSharePercent: null, knownCogsAmount: 2000, theoreticalCogsAmount: 2000, grossProfitAmount: 8000, grossMarginPercent: "80.00", completeOrderItemCount: 1, incompleteOrderItemCount: 0 };
-  vi.mocked(api.readGrossProfitReport).mockResolvedValue(ok({ data: { totals: { netSalesAmount: 20000, theoreticalCogsAmount: 4500, knownCogsAmount: 4500, grossProfitAmount: 15500, grossMarginPercent: "77.50" }, products: [{ ...row, channel: "TABLE" }, { ...row, channel: "TAKEAWAY", knownCogsAmount: 2500, theoreticalCogsAmount: 2500, grossProfitAmount: 7500, grossMarginPercent: "75.00" }], costCoverage: { totalEligibleNetSalesAmount: 20000, completeCostRevenueAmount: 20000, incompleteCostRevenueAmount: 0, coveragePercent: "100.00", incompleteCoveragePercent: "0.00", completeOrderItemCount: 2, incompleteOrderItemCount: 0, channels: [{ channel: "TABLE", netSalesAmount: 10000, completeCostRevenueAmount: 10000, incompleteCostRevenueAmount: 0, coveragePercent: "100.00", completeOrderItemCount: 1, incompleteOrderItemCount: 0 }, { channel: "TAKEAWAY", netSalesAmount: 10000, completeCostRevenueAmount: 10000, incompleteCostRevenueAmount: 0, coveragePercent: "100.00", completeOrderItemCount: 1, incompleteOrderItemCount: 0 }] }, pendingConsumptionCount: 0, inventoryConsumption: { amount: null, isEstimate: true, varianceAmount: null, missingValuationCount: 0 } }, meta: { range: { from: "2026-11-10T20:30:00.000Z", to: "2026-11-11T20:30:00.000Z" } } }) as never);
+  vi.mocked(api.readGrossProfitReport).mockResolvedValue(ok({
+    data: {
+      costBasis: emptyReportBasis,
+      inventoryCoverage: emptyReportInventoryCoverage,
+      totals: { netSalesAmount: 20000, theoreticalCogsAmount: 4500, knownCogsAmount: 4500, grossProfitAmount: 15500, grossMarginPercent: "77.50" },
+      products: [{ ...row, channel: "TABLE" }, { ...row, channel: "TAKEAWAY", knownCogsAmount: 2500, theoreticalCogsAmount: 2500, grossProfitAmount: 7500, grossMarginPercent: "75.00" }],
+      costCoverage: { totalEligibleNetSalesAmount: 20000, completeCostRevenueAmount: 20000, incompleteCostRevenueAmount: 0, coveragePercent: "100.00", incompleteCoveragePercent: "0.00", completeOrderItemCount: 2, incompleteOrderItemCount: 0, channels: [{ channel: "TABLE", netSalesAmount: 10000, completeCostRevenueAmount: 10000, incompleteCostRevenueAmount: 0, coveragePercent: "100.00", completeOrderItemCount: 1, incompleteOrderItemCount: 0 }, { channel: "TAKEAWAY", netSalesAmount: 10000, completeCostRevenueAmount: 10000, incompleteCostRevenueAmount: 0, coveragePercent: "100.00", completeOrderItemCount: 1, incompleteOrderItemCount: 0 }] },
+      pendingConsumptionCount: 0,
+      inventoryConsumption: { amount: null, isEstimate: true, varianceAmount: null, missingValuationCount: 0 },
+    },
+    meta: { range: { from: "2026-11-10T20:30:00.000Z", to: "2026-11-11T20:30:00.000Z" } },
+  }) as never);
   render(<InventoryWorkspace catalog={packagingCatalog} role="DEVELOPER" />);
   fireEvent.click(await screen.findByRole("button", { name: "سود ناخالص" }));
   const table = await screen.findByRole("region", { name: "جدول سود محصولات" });
