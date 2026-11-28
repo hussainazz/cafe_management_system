@@ -1,3 +1,61 @@
+# Active delivery — Independent ingredient tracking and component consumption
+
+Approved 27 November 2026. This increment supersedes whole-order all-or-nothing
+stock deduction. It is local implementation only; production migration,
+inventory reset, release, and stock activation remain separately gated.
+
+- [x] Record the approved tracking, count-boundary, shortage, purchase,
+  reversal, and legacy-data policies in planning docs before code changes.
+- [x] Add additive schema migrations, normalized consumption components,
+  tracking epoch/legacy classification, and shared API contracts.
+- [x] Implement independent component deduction, shortage retry, count
+  absorption, untracked purchase history, and safe reversal semantics.
+- [x] Update affected costing/reporting summaries and Manager inventory APIs.
+- [x] Integrate ingredient activation progress, explicit counts, stock states,
+  filters, alerts, and component-level shortage reconciliation in POS.
+- [x] Add same-stock checkout/backfill and estimate-line merge regressions; pass
+  the full isolated API suite and record final inventory response times.
+- [x] Complete the 6.2-sol follow-up review after its final merge fixes; the
+  Impeccable critique and audit recommendations are implemented.
+
+## Current status
+
+Planning policy and migration cutover rules are recorded. Six additive
+migrations were applied to the authorized local development database
+`cafe_management`; no production database or service was changed. The full
+isolated API suite passed all 32 test files on `cafe_management_test`; the
+migration-upgrade rehearsal also passed. The POS suite passed 297 tests, and
+API, POS, and contracts typechecks passed. A later 6.2-sol follow-up found
+same-stock recipe-source merging and estimate-line total edge cases. The code
+now records recipe source paths, adds only newly resolved source quantities,
+keeps legacy same-stock changes incomplete when attribution is ambiguous,
+updates a paid component ledger by the resolved delta, and totals only newly
+accepted estimate lines. Follow-up fixes now keep takeaway-package provenance
+separate when packaging shares stock with a recipe ingredient, preserve exact
+frozen unit rates and raw source precision, retry ambiguous legacy items after
+a later recipe edit, allow sibling lines to consume stock in one payment
+cycle, and count only items/orders actually resolved in costing audit data.
+The focused activation suite passed all 30 tests, the direct packaging-merge
+regression passed, and the estimate merge unit suite passed both tests. The
+final full API suite passed all 32 test files. The six-operation benchmark
+records the final run. The final 6.2-sol review found no actionable issues.
+
+The local POS browser review confirmed unknown stock stays distinct from zero,
+the guided first-count route opens the per-item activation form, and the form
+preserves entered values when order review is blocked. At the user's request,
+one stale unpaid order with incomplete costing was logically deleted through
+the local order service. A local read-only scan found nine other unpaid and two
+partially-paid open orders with incomplete ingredient requirements; any such
+order blocks count review. No count was posted. The audit results and
+performance measurements are recorded. Final UI polish clarifies
+the master order-deduction switch separately from per-item tracking, labels
+pre-activation count dates as historical, puts support IDs in lower-emphasis
+text, and removes repeated progress metrics. Production release, stock counts,
+and café-device acceptance remain gated.
+
+Left: café-device workflow acceptance and any separately authorized
+production migration, release, or physical stock activation.
+
 ## Local POS follow-up — recipe picker cleanup (26 November 2026)
 
 - [x] Hide generated option-ID and base markers in recipe picker labels while
