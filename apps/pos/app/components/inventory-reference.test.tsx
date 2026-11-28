@@ -134,7 +134,7 @@ it("leaves a gap for missing daily costs and provides keyboard day selection", (
     target: { value: "2026-11-09" },
   });
   expect(screen.getByText("سود ناخالص محاسبه نشده")).toBeTruthy();
-  expect(screen.getByText(/روزهای با هزینه‌ی ناقص/)).toBeTruthy();
+  expect(screen.getByText(/روزهایی که سود آن‌ها قابل محاسبه نیست/)).toBeTruthy();
   expect(document.querySelectorAll('path[stroke="#7ed4ac"]')).toHaveLength(2);
 });
 
