@@ -180,7 +180,7 @@ production migration, release, or physical stock activation.
   separately per file. Source commit:
   `6ad7dbc11082a007008ac5861c68f02fa2bed59f`.
 - [x] Push all unpublished commits. `origin/main` matches
-  `ecaa52770e7152db199bfeae45dde272949ac36c`.
+  `88f350ca8bac5933857902c2947dee03263b2cb7`.
 - [x] Build `cafe-inventory-20261128-446f0f2bf090` from source commit
   `446f0f2bf09013726decbef2a432559c294283fd`. Contracts, Prisma client, API,
   and POS production builds passed. The 373-file artifact is 8,943,524 bytes
@@ -202,10 +202,27 @@ production migration, release, or physical stock activation.
   ID; secrets, uploads, `node_modules`, web output, and Next dev/cache files are
   absent. API, contracts, and schema hashes match the active runtime; only POS
   build files differ.
-- Left: activate the verified POS build, update the release manifest, and probe
-  direct and public routes, services, logs, and release identity. Preserve the
-  inventory-boundary archives and production uploads; café-device acceptance
-  remains a separate follow-up.
+- [x] Activate `cafe-inventory-20261128-446f0f2bf090` at
+  `2026-11-28T18:05:21Z`. The direct API readiness endpoint, direct POS page and
+  release endpoint, public `/pos/release`, `/pos`, `/menu`, and
+  `/pos/api/v1/health/ready` return HTTP 200. The public release response has
+  `private, no-store, max-age=0`; all 10 referenced POS static assets return
+  HTTP 200. The direct and public release IDs and POS `.next/BUILD_ID` match.
+- [x] Reverify all 373 staged and active payload files against their SHA-256
+  manifest entries. The active manifest now identifies this release and its
+  previous release. All four services are active with zero restarts, and the
+  POS error log is empty for the 10-minute post-activation window.
+- [x] Production had all 74 migrations current before activation. This artifact
+  has no schema change or new migrations; none were applied, and no database
+  reset or seed ran. The verified PostgreSQL backup and rollback archive are
+  recorded in the active manifest and retained. The independent inventory
+  boundary archives remain protected.
+- [x] Preserve VPS uploads: `apps/api/data/product-images` remains at 32 files
+  / 5,759,237 bytes with tree SHA-256
+  `095ef326e10251e3b8f228b7d1f9dd5c20ec765dae5a40e330a2d8ebc6d8366c`.
+- Left: verify the mixed-period inventory and cashier workflows in an
+  authenticated café POS browser/device. This hardware and user-workflow
+  acceptance remains separate from the deployment and health checks above.
 
 ## Local POS follow-up — recipe picker cleanup (26 November 2026)
 
