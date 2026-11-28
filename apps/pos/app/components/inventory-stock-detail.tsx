@@ -199,6 +199,7 @@ export function InventoryStockDetail({
                 <li key={row.id}>
                   <div>
                     <strong>{inventoryMovementLabels[row.kind] ?? row.kind}</strong>
+                    {row.isLegacy ? <small>سابقه‌ی دوره‌ی قدیم موجودی</small> : null}
                     <small>
                       {new Date(row.occurredAt).toLocaleString("fa-IR", {
                         timeZone: "Asia/Tehran",
