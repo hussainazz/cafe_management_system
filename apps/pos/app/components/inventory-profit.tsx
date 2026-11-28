@@ -531,6 +531,44 @@ export function InventoryProfitPanel({ catalog, onInspectProduct }: { catalog?: 
                   : ""}
               </p>
             </section>
+            <section className="manager-card inventory-tracking-report">
+              <header>
+                <h2>پوشش گردش مستقل مواد</h2>
+                <p>درصد شمارش فقط مواد فعال را می‌سنجد. بازه‌ی گزارش و مصرف‌های قدیمی جداگانه مشخص شده‌اند.</p>
+              </header>
+              <div className="inventory-tracking-report__progress">
+                <strong>{report.data.inventoryCoverage.trackingCompletionPercent === null ? "—" : `${inventoryNumber(report.data.inventoryCoverage.trackingCompletionPercent)}٪`}</strong>
+                <progress max={100} value={Number(report.data.inventoryCoverage.trackingCompletionPercent ?? 0)} aria-label="درصد تکمیل شمارش مواد فعال" />
+              </div>
+              <dl className="inventory-coverage">
+                <div><dt>مواد فعالِ شمارش‌شده</dt><dd>{inventoryNumber(report.data.inventoryCoverage.trackedStockItemCount)} از {inventoryNumber(report.data.inventoryCoverage.totalActiveStockItemCount)}</dd></div>
+                <div><dt>مواد فعالِ شمارش‌نشده</dt><dd>{inventoryNumber(report.data.inventoryCoverage.untrackedStockItemCount)}</dd></div>
+                <div><dt>اجزای پیش از شروع گردش</dt><dd>{inventoryNumber(report.data.inventoryCoverage.preTrackingComponentCount)}</dd></div>
+                <div><dt>اجزای با کسری باز</dt><dd>{inventoryNumber(report.data.inventoryCoverage.outstandingComponentCount)}</dd></div>
+                <div><dt>سفارش‌های قدیمیِ بدون تفکیک جزئی</dt><dd>{inventoryNumber(report.data.inventoryCoverage.legacyOrderItemCount)}</dd></div>
+                <div><dt>شروع دوره پس از آغاز گردش</dt><dd>{report.data.inventoryCoverage.periodStartsAfterTrackingEpoch ? "بله" : "خیر"}</dd></div>
+              </dl>
+              <p className="inventory-note">
+                {report.data.inventoryCoverage.trackingEpochStartedAt
+                  ? `آغاز دوره‌ی اصلی گردش: ${new Date(report.data.inventoryCoverage.trackingEpochStartedAt).toLocaleString("fa-IR", { timeZone: "Asia/Tehran", dateStyle: "medium", timeStyle: "short" })}.`
+                  : "دوره‌ی اصلی گردش موجودی هنوز فعال نشده است."}
+                {report.data.inventoryCoverage.legacyConsumptionCount > 0
+                  ? ` ${inventoryNumber(report.data.inventoryCoverage.legacyConsumptionCount)} مصرف قدیمی برای گزارش حفظ شده‌اند و دوباره از موجودی کسر نمی‌شوند.`
+                  : ""}
+              </p>
+            </section>
+            <section className="manager-card inventory-cost-basis-report">
+              <header>
+                <h2>فروش بر پایه‌ی نوع بهای مواد</h2>
+                <p>مبالغ فروش و تعداد ردیف سفارش؛ هزینه‌ی ناقص یا سابقه‌ی قدیمی در دسته‌ی واقعی قرار نمی‌گیرد.</p>
+              </header>
+              <dl className="inventory-coverage">
+                {([ ["actual", "بهای واقعی"], ["estimated", "بهای برآوردی"], ["mixed", "بهای ترکیبی"], ["incomplete", "بهای ناقص"], ["legacy", "سابقه‌ی قدیمی"] ] as const).map(([basis, label]) => {
+                  const values = report.data.costBasis[basis];
+                  return <div key={basis}><dt>{label}</dt><dd><bdi>{money(values.netSalesAmount)}</bdi><small className="inventory-cell-note">{inventoryNumber(values.orderItemCount)} ردیف سفارش</small></dd></div>;
+                })}
+              </dl>
+            </section>
           </div>
           <section className="manager-card inventory-report-products">
             <header>
