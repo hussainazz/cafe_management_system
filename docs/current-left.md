@@ -181,10 +181,17 @@ production migration, release, or physical stock activation.
   `6ad7dbc11082a007008ac5861c68f02fa2bed59f`.
 - [x] Push all unpublished commits. `origin/main` matches
   `ecaa52770e7152db199bfeae45dde272949ac36c`.
-- Left: build and hash the coordinated API/contracts/POS artifact, validate
-  fresh database and runtime rollback backups, upload and verify staging, then
-  activate and probe the release. Preserve the inventory-boundary archives and
-  production uploads; café-device acceptance remains a separate follow-up.
+- [x] Build `cafe-inventory-20261128-446f0f2bf090` from source commit
+  `446f0f2bf09013726decbef2a432559c294283fd`. Contracts, Prisma client, API,
+  and POS production builds passed. The 409-file artifact is 16,903,748 bytes
+  with SHA-256
+  `e9123b3d55984054069fae06e509d83236d631e1e0db1bcc207890c69dc2310d`; the POS
+  build ID matches and all payload hashes verify. It contains all 74 migrations
+  and needs no migration application.
+- Left: validate fresh database and runtime rollback backups, upload and verify
+  staging, then activate and probe the release. Preserve the inventory-boundary
+  archives and production uploads; café-device acceptance remains a separate
+  follow-up.
 
 ## Local POS follow-up — recipe picker cleanup (26 November 2026)
 
