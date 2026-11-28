@@ -18,6 +18,35 @@ async function login(role: "DEVELOPER" | "STAFF"): Promise<Cookies> {
 }
 
 describe("Manager sales analytics", () => {
+  it("keeps sales demand while excluding legacy costs from mixed-epoch financial analytics", async () => {
+    const manager = await login("DEVELOPER"); const staff = await login("STAFF");
+    const category = await app.prisma.category.create({ data: { name: `Epoch analytics ${randomUUID()}`, displayOrder: 1 } });
+    const product = await app.prisma.product.create({ data: { categoryId: category.id, name: "Epoch analytics coffee", priceAmount: 10_000, preparationDeadlineMinutes: 1, displayOrder: 1 } });
+    const orderIds: string[] = [];
+    for (let index = 0; index < 2; index += 1) {
+      const created = await app.inject({ method: "POST", url: "/api/v1/orders", cookies: staff, headers: { "idempotency-key": randomUUID() }, payload: { channel: "TAKEAWAY", items: [{ productId: product.id, quantity: 1, options: [] }] } });
+      expect(created.statusCode, created.body).toBe(201);
+      const order = created.json().data;
+      const paid = await app.inject({ method: "POST", url: `/api/v1/orders/${order.id}/record-settlement`, cookies: staff, headers: { "idempotency-key": randomUUID() }, payload: { expectedVersion: order.version, allocationMode: "AMOUNT", amount: 10_000, payments: [{ method: "CASH", amount: 10_000 }] } });
+      expect(paid.statusCode, paid.body).toBe(201);
+      orderIds.push(order.id);
+    }
+    await app.prisma.orderConsumption.updateMany({ where: { orderId: orderIds[0]! }, data: { isLegacy: true } });
+    const date = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tehran", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+    const response = await app.inject({ method: "GET", url: `/api/v1/admin/reports/sales-analytics?fromDate=${date}&toDate=${date}&intervalMinutes=60`, cookies: manager });
+    expect(response.statusCode, response.body).toBe(200);
+    const data = response.json().data;
+    expect(data.overview.operationalDemand.netSalesAmount).toBe(20_000);
+    expect(data.overview.financialRecognition.netSalesAmount).toBe(10_000);
+    expect(data.timeSemantics.financialInventoryBasis).toBe("CURRENT_EXCLUDING_LEGACY");
+    expect(data.insights.contributionPerOperatingHourAmount).toBeNull();
+    await app.prisma.orderConsumption.updateMany({ where: { orderId: orderIds[1]! }, data: { isLegacy: true } });
+    const legacy = await app.inject({ method: "GET", url: `/api/v1/admin/reports/sales-analytics?fromDate=${date}&toDate=${date}&intervalMinutes=60`, cookies: manager });
+    expect(legacy.statusCode, legacy.body).toBe(200);
+    expect(legacy.json().data.timeSemantics.financialInventoryBasis).toBe("LEGACY");
+    expect(legacy.json().data.overview.financialRecognition.netSalesAmount).toBe(20_000);
+  });
+
   it("keeps order demand, first item entry, and financial recognition on their Tehran-local timestamps", async () => {
     const manager = await login("DEVELOPER");
     const staff = await login("STAFF");
