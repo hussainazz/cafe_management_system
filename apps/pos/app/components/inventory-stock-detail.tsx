@@ -19,10 +19,15 @@ import { InventoryIcon, EditIcon, ClockIcon } from "./icons";
 export function InventoryStockDetail({
   item,
   onEdit,
+  onInitialize,
 }: {
   item: InventoryStockItem;
   onEdit: () => void;
+  onInitialize: () => void;
 }) {
+  const formatInventoryDate = (value: string | null) => value
+    ? new Date(value).toLocaleString("fa-IR", { timeZone: "Asia/Tehran", dateStyle: "medium", timeStyle: "short" })
+    : "ثبت نشده";
   const [tab, setTab] = useState<"summary" | "movements">("summary");
   const [rows, setRows] = useState<InventoryMovement[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -88,6 +93,18 @@ export function InventoryStockDetail({
               </dd>
             </div>
             <div>
+              <dt>وضعیت پیگیری موجودی</dt>
+              <dd>{item.balance.trackingStartedAt ? "فعال" : "شمارش اولیه انجام نشده"}</dd>
+            </div>
+            <div>
+              <dt>شروع پیگیری موجودی</dt>
+              <dd>{formatInventoryDate(item.balance.trackingStartedAt)}</dd>
+            </div>
+            <div>
+              <dt>{!item.balance.trackingStartedAt && item.lastVerifiedCountAt ? "آخرین شمارش پیش از شروع پیگیری فعلی" : "آخرین شمارش ثبت‌شده"}</dt>
+              <dd>{formatInventoryDate(item.lastVerifiedCountAt)}</dd>
+            </div>
+            <div>
               <dt>ارزش موجودی</dt>
               <dd>
                 {item.balance.carryingValueAmount === null
@@ -123,7 +140,7 @@ export function InventoryStockDetail({
           </dl>
           <p className={`inventory-note${lowInventoryItem(item) ? " inventory-low-stock" : ""}`}>
             {!item.balance.trackingStartedAt
-              ? "برای نمایش وضعیت، موجودی آغازین این کالا را ثبت کنید."
+              ? "موجودی فیزیکی این ماده هنوز ثبت نشده است؛ تا آن زمان آن را صفر یا موجود در نظر نمی‌گیریم."
               : item.lowStockThreshold == null
                 ? "هشدار کمبود برای این کالا تنظیم نشده است."
                 : lowInventoryItem(item)
@@ -207,6 +224,7 @@ export function InventoryStockDetail({
           )}
         </>
       )}
+      {!item.balance.trackingStartedAt && <button className="primary-button" type="button" onClick={onInitialize}>ثبت شمارش اولیه و شروع پیگیری موجودی</button>}
       <button className="primary-button" type="button" onClick={onEdit}>
         <EditIcon /> ویرایش کالا و حد هشدار
       </button>
