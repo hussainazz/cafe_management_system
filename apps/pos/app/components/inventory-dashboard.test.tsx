@@ -17,6 +17,8 @@ const item = {
   archivedAt: null,
   balance: { quantityOnHand: "0.000000", carryingValueAmount: 0, trackingStartedAt: "2026-11-01" },
 };
+const emptyBasis = { actual: { netSalesAmount: 0, orderItemCount: 0 }, estimated: { netSalesAmount: 0, orderItemCount: 0 }, mixed: { netSalesAmount: 0, orderItemCount: 0 }, incomplete: { netSalesAmount: 0, orderItemCount: 0 }, legacy: { netSalesAmount: 0, orderItemCount: 0 } };
+const emptyInventoryCoverage = { trackingEpochStartedAt: "2026-11-01T00:00:00Z", periodStartsAfterTrackingEpoch: true, trackedStockItemCount: 1, untrackedStockItemCount: 1, totalActiveStockItemCount: 2, trackingCompletionPercent: "50.00", legacyConsumptionCount: 0, legacyPendingConsumptionCount: 0, legacyOrderItemCount: 0, preTrackingComponentCount: 0, trackedComponentCount: 1, outstandingComponentCount: 0 };
 const report = {
   data: {
     soldProducts: [
@@ -50,6 +52,7 @@ const report = {
         grossMarginPercent: null,
         completeOrderItemCount: 0,
         incompleteOrderItemCount: 1,
+        costBasis: emptyBasis,
       },
       {
         productId: "loss",
@@ -69,6 +72,7 @@ const report = {
         grossMarginPercent: "-200.00",
         completeOrderItemCount: 1,
         incompleteOrderItemCount: 0,
+        costBasis: emptyBasis,
       },
       {
         productId: "profit",
@@ -88,6 +92,7 @@ const report = {
         grossMarginPercent: "0.00",
         completeOrderItemCount: 1,
         incompleteOrderItemCount: 0,
+        costBasis: emptyBasis,
       },
     ],
     costCoverage: {
@@ -103,6 +108,8 @@ const report = {
         { channel: "TAKEAWAY", netSalesAmount: 600, completeCostRevenueAmount: 600, incompleteCostRevenueAmount: 0, coveragePercent: "100.00", completeOrderItemCount: 2, incompleteOrderItemCount: 0 },
       ],
     },
+    costBasis: emptyBasis,
+    inventoryCoverage: emptyInventoryCoverage,
     pendingConsumptionCount: 1,
     inventoryConsumption: {
       amount: null,
@@ -134,11 +141,11 @@ describe("inventory overview", () => {
         onNavigate={vi.fn()}
       />,
     );
-    expect(screen.getByText("در انتظار کسر موجودی").closest("div")!.textContent).toContain(
+    expect(screen.getByText("مصرف‌های نیازمند پیگیری").closest("div")!.textContent).toContain(
       "دست‌کم ۱",
     );
     expect(
-      screen.getByText("فهرست بارگذاری‌شده همه‌ی سفارش‌های در انتظار را شامل نمی‌شود"),
+      screen.getByText("فهرست بارگذاری‌شده همه‌ی موارد را شامل نمی‌شود"),
     ).toBeTruthy();
     await screen.findByText("هنوز تغییری در موجودی ثبت نشده است.");
   });
@@ -195,7 +202,8 @@ describe("inventory overview", () => {
     expect(screen.getByText("ارزش‌گذاری ناقص")).toBeTruthy();
     expect(screen.getByText("۱ قلم بدون ارزش‌گذاری کامل")).toBeTruthy();
     const list = screen.getByRole("heading", { name: "هشدارهای موجودی" }).closest("section")!;
-    expect(within(list).getByText("مقدار آغازین ثبت نشده")).toBeTruthy();
+    expect(within(list).getByText(/ماده هنوز شمارش اولیه ندارد/)).toBeTruthy();
+    expect(within(list).queryByText("مقدار آغازین ثبت نشده")).toBeNull();
     expect(within(list).getByText("موجودی صفر")).toBeTruthy();
     expect(screen.queryByText("قدیمی")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "بررسی اقلام موجودی" }));
