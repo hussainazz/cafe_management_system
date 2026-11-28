@@ -66,6 +66,25 @@ export function saleOptions(item: any): SaleOption[] {
 export function salesVariantKey(productId: string, channel: "TABLE" | "TAKEAWAY", options: SaleOption[]) {
   return `${productId}:${channel}:${options.map((option) => `${option.optionId}=${option.quantity}`).join(",")}`;
 }
+const COST_BASIS_KEYS = ["actual", "estimated", "mixed", "incomplete", "legacy"] as const;
+type CostBasisKey = typeof COST_BASIS_KEYS[number];
+type CostBasisTotals = Record<CostBasisKey, { netSalesAmount: bigint; orderItemCount: number }>;
+function emptyCostBasisTotals(): CostBasisTotals {
+  return { actual: { netSalesAmount: 0n, orderItemCount: 0 }, estimated: { netSalesAmount: 0n, orderItemCount: 0 }, mixed: { netSalesAmount: 0n, orderItemCount: 0 }, incomplete: { netSalesAmount: 0n, orderItemCount: 0 }, legacy: { netSalesAmount: 0n, orderItemCount: 0 } };
+}
+function classifyCostBasis(consumption: { isLegacy?: boolean }, item: any): CostBasisKey {
+  if (consumption.isLegacy) return "legacy";
+  const snapshot = item.costSnapshot && typeof item.costSnapshot === "object" && !Array.isArray(item.costSnapshot)
+    ? item.costSnapshot as { estimatedCostAmount?: number; estimatedCosts?: unknown[]; components?: Array<{ costBasis?: string }> }
+    : {};
+  const components = Array.isArray(snapshot.components) ? snapshot.components : [];
+  const hasEstimated = (Array.isArray(snapshot.estimatedCosts) && snapshot.estimatedCosts.length > 0) || (snapshot.estimatedCostAmount ?? 0) !== 0 || components.some((component) => component.costBasis === "ESTIMATED");
+  const hasActual = components.some((component) => component.costBasis === "ACTUAL");
+  if (!item.isCostComplete || components.some((component) => component.costBasis === "INCOMPLETE")) return "incomplete";
+  if (hasActual && hasEstimated) return "mixed";
+  if (hasEstimated) return "estimated";
+  return "actual";
+}
 export async function grossProfitReport(prisma: PrismaClient, query: GrossProfitReportQuery) {
   const activatedAt = await inventoryActivation(prisma);
   const now = new Date();
@@ -75,7 +94,7 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
   }
 
   const range = tehranReportRange(query);
-  const consumptions = await loadRecognizedConsumptions(prisma, range, false);
+  const consumptions = await loadRecognizedConsumptions(prisma, range, false, true);
 
   // An edit can close a partially paid order after its last settlement.
   // The recognition timestamp records that transition even before turnover.
@@ -123,6 +142,7 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
     theoreticalCogsAmount: number;
     completeOrderItemCount: number;
     incompleteOrderItemCount: number;
+    costBasis: CostBasisTotals;
   }>();
   const daily = new Map<string, { date: string; netSalesAmount: bigint; knownCogsAmount: number; incompleteOrderItemCount: number }>();
   // Include quiet days without implying a margin where there were no sales.
@@ -139,11 +159,31 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
     incompleteOrderItemCount: 0,
   }]));
   let pendingConsumptionCount = 0;
+  let legacyPendingConsumptionCount = 0;
   let untrackedConsumptionCount = 0;
+  let legacyConsumptionCount = 0;
+  let legacyOrderItemCount = 0;
+  let preTrackingComponentCount = 0;
+  let trackedComponentCount = 0;
+  let outstandingComponentCount = 0;
+  let historicalPhysicalConsumptionReused = false;
+  const costBasis = emptyCostBasisTotals();
   let estimatedCostAmount = 0;
   for (const consumption of consumptions) {
-    if (consumption.status === "PENDING") pendingConsumptionCount += 1;
-    if (consumption.status === "UNTRACKED") untrackedConsumptionCount += 1;
+    if (consumption.isLegacy) legacyConsumptionCount += 1;
+    if (consumption.isLegacy || consumption.components?.some((component) => component.reusedPriorCycleQuantity.gt(0))) {
+      historicalPhysicalConsumptionReused = true;
+    }
+    if (consumption.status === "PENDING" || consumption.status === "PARTIALLY_POSTED") {
+      if (consumption.isLegacy) legacyPendingConsumptionCount += 1;
+      else pendingConsumptionCount += 1;
+    }
+    if (!consumption.isLegacy && consumption.status === "UNTRACKED") untrackedConsumptionCount += 1;
+    for (const component of consumption.components ?? []) {
+      if (component.status === "PRE_TRACKING") preTrackingComponentCount += 1;
+      if (component.trackingEligible) trackedComponentCount += 1;
+      if (component.outstandingQuantity.gt(0)) outstandingComponentCount += 1;
+    }
     const day = daily.get(todayInTehran.format(consumption.recognizedAt))!;
     for (const item of consumption.items) {
       estimatedCostAmount += Number((item.costSnapshot as { estimatedCostAmount?: number })?.estimatedCostAmount ?? 0);
@@ -163,11 +203,18 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
         theoreticalCogsAmount: 0,
         completeOrderItemCount: 0,
         incompleteOrderItemCount: 0,
+        costBasis: emptyCostBasisTotals(),
       };
       const itemRevenue = item.orderItem.settlementAllocations
         .filter((allocation) => allocation.settlement.reversal === null)
         .reduce((sum, allocation) => sum + BigInt(allocation.amount), 0n);
       const channelTotals = byChannel.get(channel)!;
+      const basis = classifyCostBasis(consumption, item);
+      costBasis[basis].netSalesAmount += itemRevenue;
+      costBasis[basis].orderItemCount += 1;
+      product.costBasis[basis].netSalesAmount += itemRevenue;
+      product.costBasis[basis].orderItemCount += 1;
+      if (consumption.isLegacy) legacyOrderItemCount += 1;
       product.soldQuantity += item.quantity;
       product.soldWeightGrams += (item.weightGrams ?? 0) * item.quantity;
       product.netSalesAmount += itemRevenue;
@@ -205,10 +252,24 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
     : null;
   const grossProfitAmount = theoreticalCogsAmount === null ? null : signedAmountNumber(recognizedContribution(netSalesRevenue, theoreticalCogsAmount));
   const stockItems = await prisma.stockItem.findMany({
-    select: { id: true, createdAt: true, balance: { select: { carryingValueAmount: true, trackingStartedAt: true } } },
+    select: { id: true, createdAt: true, isActive: true, archivedAt: true, balance: { select: { carryingValueAmount: true, trackingStartedAt: true } } },
   });
   const eligibleStockItems = stockItems.filter((item) => item.createdAt < range.to);
+  const activeEligibleStockItems = eligibleStockItems.filter((item) => item.isActive && item.archivedAt === null);
   const trackedIds = eligibleStockItems.filter((item) => item.balance?.trackingStartedAt).map((item) => item.id);
+  const historicalPhysicalMovement = trackedIds.length
+    ? await prisma.orderConsumptionComponent.findFirst({
+        where: {
+          stockItemId: { in: trackedIds },
+          OR: [
+            { reusedIn: { some: {} } },
+            { orderConsumption: { is: { isLegacy: true } } },
+          ],
+          movements: { some: { kind: "ORDER_CONSUMPTION", occurredAt: { gte: range.from, lt: range.to } } },
+        },
+        select: { id: true },
+      })
+    : null;
   const movements = trackedIds.length
     ? await prisma.inventoryMovement.findMany({
         where: { stockItemId: { in: trackedIds }, occurredAt: { gte: range.from, lt: now } },
@@ -217,7 +278,7 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
     : [];
   const openingCountLines = trackedIds.length
     ? await prisma.inventoryCountLine.findMany({
-        where: { stockItemId: { in: trackedIds }, count: { kind: "OPENING", status: "POSTED", postedAt: { gte: range.from, lt: range.to } } },
+        where: { stockItemId: { in: trackedIds }, count: { kind: "OPENING", status: "POSTED", measuredAt: { gte: range.from, lt: range.to } } },
         select: { stockItemId: true },
       })
     : [];
@@ -230,6 +291,9 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
     return openingCountStockIds.has(item.id);
   });
   const missingValuationCount = eligibleStockItems.length - calculableStockItems.length;
+  const trackedStockItemCount = activeEligibleStockItems.filter((item) => !!item.balance?.trackingStartedAt && item.balance.trackingStartedAt < range.to).length;
+  const untrackedStockItemCount = activeEligibleStockItems.length - trackedStockItemCount;
+  const trackingCompletionPercent = activeEligibleStockItems.length === 0 ? null : (trackedStockItemCount * 100 / activeEligibleStockItems.length).toFixed(2);
 
   let inventoryConsumptionAmount = 0;
   for (const stockItem of calculableStockItems) {
@@ -251,8 +315,10 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
       .reduce((sum, movement) => sum - movement.valueDeltaAmount, 0);
     inventoryConsumptionAmount += openingValue + openingStock + receipts - purchaseReturns - closingValue;
   }
-  const inventoryConsumptionAvailable = !!activatedAt && range.from >= activatedAt && untrackedConsumptionCount === 0 && pendingConsumptionCount === 0 && calculableStockItems.length > 0;
+  const inventoryConsumptionAvailable = !!activatedAt && range.from >= activatedAt && untrackedConsumptionCount === 0 && preTrackingComponentCount === 0 && pendingConsumptionCount === 0 && calculableStockItems.length > 0;
   const inventoryConsumption = inventoryConsumptionAvailable ? inventoryConsumptionAmount : null;
+  const varianceCoverageComplete = activeEligibleStockItems.length === trackedStockItemCount
+    && activeEligibleStockItems.every((item) => item.balance?.trackingStartedAt !== null && item.balance?.trackingStartedAt !== undefined && item.balance.trackingStartedAt <= range.from);
 
   return {
     data: {
@@ -295,8 +361,24 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
           grossMarginPercent: percentage(gross, productNetSalesAmount),
           completeOrderItemCount: product.completeOrderItemCount,
           incompleteOrderItemCount: product.incompleteOrderItemCount,
+          costBasis: Object.fromEntries(COST_BASIS_KEYS.map((basis) => [basis, { netSalesAmount: amountNumber(product.costBasis[basis].netSalesAmount), orderItemCount: product.costBasis[basis].orderItemCount }])) as Record<CostBasisKey, { netSalesAmount: number; orderItemCount: number }>,
         };
       }),
+      costBasis: Object.fromEntries(COST_BASIS_KEYS.map((basis) => [basis, { netSalesAmount: amountNumber(costBasis[basis].netSalesAmount), orderItemCount: costBasis[basis].orderItemCount }])) as Record<CostBasisKey, { netSalesAmount: number; orderItemCount: number }>,
+      inventoryCoverage: {
+        trackingEpochStartedAt: activatedAt?.toISOString() ?? null,
+        periodStartsAfterTrackingEpoch: !!activatedAt && range.from >= activatedAt,
+        trackedStockItemCount,
+        untrackedStockItemCount,
+        totalActiveStockItemCount: activeEligibleStockItems.length,
+        trackingCompletionPercent,
+        legacyConsumptionCount,
+        legacyPendingConsumptionCount,
+        legacyOrderItemCount,
+        preTrackingComponentCount,
+        trackedComponentCount,
+        outstandingComponentCount,
+      },
       costCoverage: {
         totalEligibleNetSalesAmount: amountNumber(netSalesRevenue),
         completeCostRevenueAmount: amountNumber(completeCostRevenueAmount),
@@ -317,7 +399,7 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
       inventoryConsumption: {
         amount: inventoryConsumption,
         isEstimate: true,
-        varianceAmount: inventoryConsumption !== null && missingValuationCount === 0 && theoreticalCogsAmount !== null && pendingConsumptionCount === 0
+        varianceAmount: inventoryConsumption !== null && varianceCoverageComplete && missingValuationCount === 0 && theoreticalCogsAmount !== null && pendingConsumptionCount === 0 && preTrackingComponentCount === 0 && !historicalPhysicalConsumptionReused && !historicalPhysicalMovement
           ? theoreticalCogsAmount - estimatedCostAmount - inventoryConsumption
           : null,
         missingValuationCount,
@@ -327,7 +409,7 @@ export async function grossProfitReport(prisma: PrismaClient, query: GrossProfit
   };
 }
 
-export async function loadRecognizedConsumptions(prisma: PrismaClient, range: { from: Date; to: Date }, includeProductDetails = true) {
+export async function loadRecognizedConsumptions(prisma: PrismaClient, range: { from: Date; to: Date }, includeProductDetails = true, includeInventoryComponents = false) {
   const consumptions = await prisma.orderConsumption.findMany({
     where: {
       recognizedAt: { gte: range.from, lt: range.to },
@@ -364,9 +446,17 @@ export async function loadRecognizedConsumptions(prisma: PrismaClient, range: { 
           },
         },
       },
+      ...(includeInventoryComponents ? { components: { select: { status: true, trackingEligible: true, outstandingQuantity: true, reusedPriorCycleQuantity: true } } } : {}),
     },
   });
-  return consumptions.map((consumption) => ({
+  const orderIds = [...new Set(consumptions.map((consumption) => consumption.orderId))];
+  const latestCycles = orderIds.length ? await prisma.orderConsumption.groupBy({
+    by: ["orderId"],
+    where: { orderId: { in: orderIds } },
+    _max: { cycleNumber: true },
+  }) : [];
+  const latestCycleByOrder = new Map(latestCycles.map((row) => [row.orderId, row._max.cycleNumber]));
+  return consumptions.filter((consumption) => consumption.cycleNumber === latestCycleByOrder.get(consumption.orderId)).map((consumption) => ({
     ...consumption,
     items: consumption.items.map((item) =>
       hasOnlyMissingPackagingConfiguration(item.orderItem.product.systemKey, item.costSnapshot)
