@@ -327,6 +327,11 @@ export function InventoryProfitPanel({ catalog, onInspectProduct }: { catalog?: 
               detail="سهم سود ناخالص از فروش خالص"
             />
           </dl>
+          {report.data.inventoryCoverage.mixedLegacyAndCurrentCosts ? (
+            <p className="inventory-note" role="status">
+              این بازه شامل فروش با بهای قدیمی و فروش دوره‌ی جدید است. سود ترکیبی و سود ردیف‌هایی که سابقه‌ی قدیمی دارند محاسبه نمی‌شود. مبلغ هزینه‌ی مشخص‌شده شامل هر دو دوره است. اگر فروش‌های دو دوره در روزهای جداگانه ثبت شده‌اند، می‌توانید بازه‌ها را جداگانه انتخاب کنید.
+            </p>
+          ) : report.data.inventoryCoverage.legacyOrderItemCount > 0 ? <p className="inventory-note" role="status">بهای این گزارش به دوره‌ی قدیم موجودی تعلق دارد و مبنای دوره‌ی جدید نیست.</p> : null}
           <section className="manager-card inventory-cost-coverage" aria-labelledby="inventory-cost-coverage-title">
             <header>
               <h2 id="inventory-cost-coverage-title">پوشش بهای تمام‌شده فروش</h2>
@@ -619,7 +624,7 @@ export function InventoryProfitPanel({ catalog, onInspectProduct }: { catalog?: 
                 <tbody>
                   {products.map((product) => (
                     <tr key={`${product.productId}:${product.channel ?? "TABLE"}`}>
-                      <th scope="row">{product.productName}<small className="inventory-cell-note">{product.channel === "TAKEAWAY" ? "بیرون‌بر" : product.channel === "TABLE" ? "داخل کافه" : ""}</small></th>
+                      <th scope="row">{product.productName}<small className="inventory-cell-note">{product.channel === "TAKEAWAY" ? "بیرون‌بر" : product.channel === "TABLE" ? "داخل کافه" : ""}</small>{product.costBasis?.legacy.orderItemCount ? <small className="inventory-cell-note">شامل بهای دوره‌ی قدیم موجودی</small> : null}</th>
                       <td>{renderCurrentMenuPrice(product.productId)}</td>
                       <td>
                         <bdi>{money(product.netSalesAmount)}</bdi>
