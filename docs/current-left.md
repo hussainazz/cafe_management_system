@@ -179,11 +179,12 @@ production migration, release, or physical stock activation.
 - [x] Commit the release-related source, migration, tests, and documentation
   separately per file. Source commit:
   `6ad7dbc11082a007008ac5861c68f02fa2bed59f`.
-- Left: push `main` and verify the remote head, build and hash the coordinated
-  API/contracts/POS artifact, validate fresh database and runtime rollback
-  backups, upload and verify staging, then activate and probe the release.
-  Preserve the inventory-boundary archives and production uploads;
-  café-device acceptance remains a separate follow-up.
+- [x] Push all unpublished commits. `origin/main` matches
+  `ecaa52770e7152db199bfeae45dde272949ac36c`.
+- Left: build and hash the coordinated API/contracts/POS artifact, validate
+  fresh database and runtime rollback backups, upload and verify staging, then
+  activate and probe the release. Preserve the inventory-boundary archives and
+  production uploads; café-device acceptance remains a separate follow-up.
 
 ## Local POS follow-up — recipe picker cleanup (26 November 2026)
 
