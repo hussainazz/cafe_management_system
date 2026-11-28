@@ -319,6 +319,8 @@ export function InventorySalesAnalytics({ catalog }: { catalog: ManagerCatalog }
 
     {loading && <div className="inventory-loading" role="status"><span>در حال محاسبه‌ی تحلیل فروش…</span><div aria-hidden="true" /></div>}
     {data && operationalOverview && financialOverview && <>
+      {data.timeSemantics.financialInventoryBasis === "CURRENT_EXCLUDING_LEGACY" ? <p className="inventory-note" role="status">تحلیل مالی فقط فروش دوره‌ی جدید موجودی را نشان می‌دهد و فروش‌های قدیمی را کنار می‌گذارد. تحلیل تقاضا همچنان همه‌ی فروش‌های واجد شرایط بازه را نشان می‌دهد.</p> : null}
+      {data.timeSemantics.financialInventoryBasis === "LEGACY" ? <p className="inventory-note" role="status">بهای تحلیل مالی به دوره‌ی قدیم موجودی تعلق دارد و مبنای دوره‌ی جدید نیست.</p> : null}
       <section className="sales-analytics-section" aria-labelledby="sales-analytics-overview-title">
         <header className="inventory-section-heading"><div><h2 id="sales-analytics-overview-title">نمای کلی فروش</h2></div></header>
         <dl className="inventory-metrics">
