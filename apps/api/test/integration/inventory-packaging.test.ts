@@ -179,10 +179,10 @@ describe("takeaway packaging", () => {
     const reopened = await request(f.manager, "POST", `/admin/settlements/${paid.settlements[0].id}/reverse`, { expectedVersion: firstReversal.version });
     expect(reopened).toMatchObject({ state: "OPEN", paymentStatus: "UNPAID", packagingAssignments: [assignment] });
     expect(reopened.items.every((item: { hasInventoryHistory: boolean }) => item.hasInventoryHistory)).toBe(true);
-    expect(await balance(f.cup.id)).toBe("10");
-    expect(await balance(f.holder.id)).toBe("10");
+    expect(await balance(f.cup.id)).toBe("8");
+    expect(await balance(f.holder.id)).toBe("9");
     expect((await report(f)).products).toEqual([]);
-    expect(await app.prisma.inventoryMovement.count({ where: { kind: "ORDER_RESTORATION" } })).toBe(3);
+    expect(await app.prisma.inventoryMovement.count({ where: { kind: "ORDER_RESTORATION" } })).toBe(0);
 
     await request(f.manager, "PATCH", `/orders/${created.id}`, {
       expectedVersion: reopened.version,
@@ -217,15 +217,15 @@ describe("takeaway packaging", () => {
     expect((await report(f)).totals).toEqual(paidReport.totals);
     expect(await app.prisma.orderConsumption.findMany({
       where: { orderId: created.id }, orderBy: { cycleNumber: "asc" }, select: { status: true },
-    })).toEqual([{ status: "CANCELLED" }, { status: "POSTED" }]);
+    })).toEqual([{ status: "POSTED" }, { status: "POSTED" }]);
   });
 
-  it("restores count-reconciled packaging when the physical count recorded zero stock", async () => {
+  it("keeps count-reconciled packaging at the measured quantity after a payment reversal", async () => {
     const f = await fixture(true);
     const { created } = await orderWithPackagingCharge(f, 11, 1);
     const paid = await pay(f, created);
     const consumption = await app.prisma.orderConsumption.findFirstOrThrow({ where: { orderId: created.id } });
-    expect(consumption.status).toBe("PENDING");
+    expect(consumption.status).toBe("PARTIALLY_POSTED");
     const count = await request(f.manager, "POST", "/admin/inventory/counts", {
       kind: "PHYSICAL", reason: "Count already reflects the packed order",
       lines: [
@@ -235,12 +235,12 @@ describe("takeaway packaging", () => {
       ],
     }, 201);
     await request(f.manager, "POST", `/admin/inventory/counts/${count.id}/post`, {
-      expectedVersion: 1, absorbedOrderConsumptionIds: [consumption.id],
+      expectedVersion: 1,
     }, 200, randomUUID());
     await request(f.manager, "POST", `/admin/settlements/${paid.settlements[0].id}/reverse`, { expectedVersion: paid.version });
     const restored = await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: f.cup.id } });
-    expect(restored.quantityOnHand.toString()).toBe("11");
-    expect(restored.carryingValueAmount).toBe(1_100);
+    expect(restored.quantityOnHand.toString()).toBe("0");
+    expect(restored.carryingValueAmount).toBe(0);
     expect((await report(f)).totals.netSalesAmount).toBe(0);
   });
 
@@ -460,7 +460,7 @@ describe("takeaway packaging", () => {
     expect(await app.prisma.inventoryMovement.count({ where: { orderConsumptionId: { not: null } } })).toBe(0);
   });
 
-  it("consumes packaging once on full payment and restores recorded quantities/value on reversal, repayment and deletion", async () => {
+  it("keeps consumed packaging out of inventory through reversal, repayment and deletion", async () => {
     const f = await fixture(true);
     const created = await order(f, "TAKEAWAY", 2);
     const paid = await pay(f, created);
@@ -468,23 +468,23 @@ describe("takeaway packaging", () => {
     expect(await balance(f.holder.id)).toBe("9");
     const settlement = await app.prisma.paymentSettlement.findFirstOrThrow({ where: { orderId: created.id } });
     const reopened = await request(f.manager, "POST", `/admin/settlements/${settlement.id}/reverse`, { expectedVersion: paid.version, reason: "Correction" });
-    expect(await balance(f.cup.id)).toBe("10");
+    expect(await balance(f.cup.id)).toBe("8");
     expect((await report(f)).totals.netSalesAmount).toBe(0);
     const repaid = await pay(f, reopened);
     expect(await balance(f.cup.id)).toBe("8");
     await request(f.manager, "POST", `/orders/${created.id}/delete`, { expectedVersion: repaid.version });
-    expect(await balance(f.cup.id)).toBe("10");
-    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: f.cup.id } })).carryingValueAmount).toBe(1000);
+    expect(await balance(f.cup.id)).toBe("8");
+    expect((await app.prisma.inventoryBalance.findUniqueOrThrow({ where: { stockItemId: f.cup.id } })).carryingValueAmount).toBe(800);
     expect((await report(f)).products).toEqual([]);
   });
 
-  it("keeps the whole order pending on packaging shortage and retries it once after a receipt", async () => {
+  it("deducts available packaging and retries only its outstanding shortage after a receipt", async () => {
     const f = await fixture(true);
     const created = await order(f, "TAKEAWAY", 11);
     await pay(f, created);
-    expect(await balance(f.beans.id)).toBe("1000");
-    expect(await balance(f.cup.id)).toBe("10");
-    expect(await app.prisma.orderConsumption.findFirst({ where: { orderId: created.id } })).toMatchObject({ status: "PENDING" });
+    expect(await balance(f.beans.id)).toBe("890");
+    expect(await balance(f.cup.id)).toBe("0");
+    expect(await app.prisma.orderConsumption.findFirst({ where: { orderId: created.id } })).toMatchObject({ status: "PARTIALLY_POSTED" });
     const purchase = await request(f.manager, "POST", "/admin/inventory/purchases", { receivedAt: new Date().toISOString(), lines: [{ stockItemId: f.cup.id, conversionId: null, purchaseUnitLabel: "PIECE", purchaseQuantity: "10", directCostAmount: 1000 }] }, 201);
     const key = randomUUID();
     await request(f.manager, "POST", `/admin/inventory/purchases/${purchase.id}/post`, { expectedVersion: 1 }, 200, key);
@@ -564,7 +564,7 @@ describe("conditional packaging and nested takeaway preparations", () => {
     for (const id of [f.wrapper.id, f.cap.id, f.cup.id, f.holder.id]) expect(componentQuantity(normal, id)).toBe("0");
   });
 
-  it("counts split product rows together, deducts one whole holder and restores nested packaging once", async () => {
+  it("counts split product rows together and keeps consumed nested packaging after deletion", async () => {
     const f = await latteFixture(true);
     const created = await request(f.manager, "POST", "/orders", { channel: "TAKEAWAY", items: [{ productId: f.product.id, quantity: 1, note: "first", options: [] }, { productId: f.product.id, quantity: 1, note: "second", options: [] }] }, 201, randomUUID());
     const paid = await pay(f, created);
@@ -578,8 +578,8 @@ describe("conditional packaging and nested takeaway preparations", () => {
     expect(movements).toHaveLength(1);
     expect(movements[0]!.quantityDelta.toString()).toBe("-1");
     await request(f.manager, "POST", `/orders/${created.id}/delete`, { expectedVersion: paid.version });
-    expect(await balance(f.holder.id)).toBe("10");
-    expect(await balance(f.wrapper.id)).toBe("100");
+    expect(await balance(f.holder.id)).toBe("9");
+    expect(await balance(f.wrapper.id)).toBe("98");
     expect((await report(f)).products).toEqual([]);
   });
 
@@ -596,6 +596,28 @@ describe("conditional packaging and nested takeaway preparations", () => {
     await pay(f, edited);
     expect((await report(f)).totals.theoreticalCogsAmount).toBe(280);
     expect(await balance(f.wrapper.id)).toBe("100");
+  });
+
+  it("replaces takeaway-packaging provenance without changing a same-stock recipe ingredient", async () => {
+    const f = await fixture();
+    const input = { ...f.input, takeawayPackaging: [{ stockItemId: f.beans.id, quantity: "1", mode: "PER_UNIT", minQuantity: 2 }] };
+    await request(f.manager, "PUT", `/admin/products/${f.product.id}/costing`, { ...input, expectedVersion: 1 });
+    const created = await order(f, "TAKEAWAY", 1);
+    const existingItemId = created.items[0].id;
+    const edited = await request(f.manager, "PATCH", `/orders/${created.id}`, { expectedVersion: created.version, addItems: [{ productId: f.product.id, quantity: 1, options: [] }] });
+    const addedItemId = edited.items.find((item: any) => item.id !== existingItemId).id;
+    const readComponent = async () => {
+      const row = await app.prisma.orderItemCostingSnapshot.findUniqueOrThrow({ where: { orderItemId: existingItemId } });
+      return (row.snapshot as any).components.find((component: any) => component.stockItemId === f.beans.id);
+    };
+    const component = await readComponent();
+    expect(component.quantity).toBe("11");
+    expect(component.sourceComponents).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sourceKey: "coffee", quantity: "10", takeawayPackagingQuantity: "0" }),
+      expect.objectContaining({ sourceKey: `$packaging:${f.beans.id}`, quantity: "1", takeawayPackagingQuantity: "1" }),
+    ]));
+    const added = await app.prisma.orderItemCostingSnapshot.findUniqueOrThrow({ where: { orderItemId: addedItemId } });
+    expect((added.snapshot as any).components.find((entry: any) => entry.stockItemId === f.beans.id).quantity).toBe("11");
   });
 
   it("supports quantity bands and once-per-product rules across split rows", async () => {
@@ -619,13 +641,14 @@ describe("conditional packaging and nested takeaway preparations", () => {
     expect(componentQuantity(await preview(f, "TAKEAWAY", 1, undefined, [option.id]), f.wrapper.id)).toBe("0");
   });
 
-  it("keeps grouped holders and nested wrappers pending together and restores their recorded amounts after retry", async () => {
+  it("posts grouped packaging components independently and does not restore them on reversal", async () => {
     const f = await latteFixture(true);
     const created = await order(f, "TAKEAWAY", 22);
     const paid = await pay(f, created);
-    expect(await app.prisma.orderConsumption.findFirst({ where: { orderId: created.id } })).toMatchObject({ status: "PENDING", theoreticalCogsAmount: 8360n });
-    expect(await balance(f.cookie.id)).toBe("100");
-    expect(await balance(f.wrapper.id)).toBe("100");
+    expect(await app.prisma.orderConsumption.findFirst({ where: { orderId: created.id } })).toMatchObject({ status: "PARTIALLY_POSTED", theoreticalCogsAmount: 8360n });
+    expect(await balance(f.cookie.id)).toBe("78");
+    expect(await balance(f.wrapper.id)).toBe("78");
+    expect(await balance(f.cup.id)).toBe("0");
     const purchase = await request(f.manager, "POST", "/admin/inventory/purchases", { receivedAt: new Date().toISOString(), lines: [
       { stockItemId: f.cup.id, conversionId: null, purchaseUnitLabel: "PIECE", purchaseQuantity: "20", directCostAmount: 2000 },
       { stockItemId: f.holder.id, conversionId: null, purchaseUnitLabel: "PIECE", purchaseQuantity: "1", directCostAmount: 200 },
@@ -636,9 +659,9 @@ describe("conditional packaging and nested takeaway preparations", () => {
     expect(await balance(f.wrapper.id)).toBe("78");
     const settlement = await app.prisma.paymentSettlement.findFirstOrThrow({ where: { orderId: created.id } });
     await request(f.manager, "POST", `/admin/settlements/${settlement.id}/reverse`, { expectedVersion: paid.version, reason: "Correction" });
-    expect(await balance(f.cup.id)).toBe("30");
-    expect(await balance(f.holder.id)).toBe("11");
-    expect(await balance(f.wrapper.id)).toBe("100");
+    expect(await balance(f.cup.id)).toBe("8");
+    expect(await balance(f.holder.id)).toBe("0");
+    expect(await balance(f.wrapper.id)).toBe("78");
   });
 
   it("does not combine different products into a holder group and marks inactive nested wrappers incomplete", async () => {
