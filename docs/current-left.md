@@ -196,8 +196,14 @@ production migration, release, or physical stock activation.
   `/opt/cafe-menu-release-backups/rollback-before-cafe-inventory-20261128-446f0f2bf090.tar.gz`
   (374 entries; SHA-256
   `f00bda891b7689f77ba3b1285ce95d004bbb8e51a0a3aad52ca6dc8e1426d7d8`).
-- Left: upload and verify staging, then activate and probe the release. Preserve
-  the inventory-boundary archives and production uploads; café-device acceptance
+- [x] Upload the archive and manifest to
+  `/opt/cafe-menu-release-staging/cafe-inventory-20261128-446f0f2bf090/`.
+  The remote staged payload matches all 409 manifest hashes and the POS build
+  ID; secrets, uploads, `node_modules`, web output, and Next dev/cache files are
+  absent.
+- Left: activate API/contracts/POS from the verified payload and probe direct
+  and public routes, services, logs, and release identity. Preserve the
+  inventory-boundary archives and production uploads; café-device acceptance
   remains a separate follow-up.
 
 ## Local POS follow-up — recipe picker cleanup (26 November 2026)
