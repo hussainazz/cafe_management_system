@@ -1,6 +1,8 @@
 import type { ApiFailure } from "./api-client";
 
 const messages: Record<string, string> = {
+  "This count was measured before the inventory reset. Recount and save the draft again.": "این شمارش پیش از شروع دوره‌ی جدید موجودی انجام شده است. مواد را دوباره بشمارید و پیش‌نویس را ذخیره کنید.",
+  "Pricing reports cannot combine legacy and current inventory cost periods.": "این گزارش بهای دوره‌ی قدیم و جدید موجودی را با هم مقایسه نمی‌کند. بازه‌ای با سابقه‌ی هم‌دوره انتخاب کنید.",
   "An active stock item with this name already exists.": "کالای فعالی با این نام وجود دارد. نام دیگری وارد کنید.",
   "Conversion labels must be unique for a stock item.": "نام بسته‌بندی‌های یک کالا نباید تکراری باشد.",
   "An archived stock item cannot be edited.": "این کالا بایگانی شده و قابل ویرایش نیست.",
