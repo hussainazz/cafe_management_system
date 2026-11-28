@@ -20,7 +20,7 @@ inventory reset, release, and stock activation remain separately gated.
 
 ## Current status
 
-Planning policy and migration cutover rules are recorded. Six additive
+Planning policy and migration cutover rules are recorded. Seven additive
 migrations were applied to the authorized local development database
 `cafe_management`; no production database or service was changed. The full
 isolated API suite passed all 32 test files on `cafe_management_test`; the
@@ -55,6 +55,132 @@ and café-device acceptance remain gated.
 
 Left: café-device workflow acceptance and any separately authorized
 production migration, release, or physical stock activation.
+
+## Production inventory baseline preparation — 28 November 2026
+
+- [x] Inspect the live release, production migration history, inventory
+  activation, balances, pending consumptions, protected business records,
+  relevant foreign keys, and running services without modifying the database.
+- [x] Run the isolated legacy-to-component migration rehearsal. Create a
+  protected full production backup and a separate inventory archive; both
+  archives passed PostgreSQL archive listing and full decoding checks. Restore
+  the full backup into a separate local test database, verify its key record
+  counts and migration state, and remove that temporary database.
+- [x] Reproduce mixed-epoch gross-margin aggregation in a focused test. The
+  local gross-profit report now withholds combined margin and cost totals when
+  legacy and current sale costs are mixed, retains revenue, and explains the
+  limitation in the POS. The independent-activation API file passed 31 tests,
+  the inventory API file passed 78 tests, and the POS inventory-workspace file
+  passed 69 tests after this change. API and POS typechecks passed; the full
+  API suite passed before this follow-up change.
+- [x] Reject pricing experiment comparisons and simulations that mix legacy
+  and current cost histories; label legacy-only calculations. The pricing API
+  integration file passed 5 tests, and the POS error-message test and
+  typecheck passed. These changes are local only.
+- [x] Keep operational sales visible in mixed-period sales analytics while
+  limiting its financial view to current-period records and marking legacy-only
+  views. Suppress the per-hour contribution when its selected hours include
+  excluded legacy sales. The sales analytics API and POS files each passed
+  3 tests; API and POS typechecks passed.
+- [x] Fix and rehearse the retained opening-movement uniqueness constraint.
+  All active production ingredients have an old opening movement, and the
+  old per-stock index prevents a new nonzero opening count. A local additive
+  migration removes that index while retaining per-count-line uniqueness;
+  concurrent initialization and the populated migration rehearsal passed.
+  Legacy count dates are hidden for ingredients awaiting a new count. The
+  independent-activation API file passed 35 tests after these changes.
+- [x] Reject stale pre-reset draft counts until they are remeasured and saved;
+  show retained legacy counts and movements as old-period history. Focused API
+  regressions pass, and the complete POS suite passed 302 tests after these
+  changes. The complete API suite passed 32 files; a subsequent mixed-period
+  daily-report adjustment passed its focused regression, and 77 affected POS
+  tests passed after the accompanying copy changes.
+- [x] Recheck the existing checksum mismatch for applied migration
+  `20260918143000_add_pos_only_packing_products`. The other 66 production
+  migration checksums match the checkout; the differing checkout file also
+  matches the active deployment and retained October release. The original
+  applied SQL has not yet been recovered. The same exception and a successful
+  forward deployment were recorded in `docs/planning/production-gates.md` on
+  19 November. Carry the residual uncertainty into the dry run; do not rewrite
+  production history.
+- [x] Restore the pre-cutover production backup to a separate local test
+  database and rehearse all seven pending migrations. All 186 archived
+  balances matched their original values and tracking timestamps, current
+  balances were uninitialized, legacy consumptions were retained, and
+  protected record counts and the unreversed settlement total matched. The
+  temporary database was removed. The known historical checksum exception was
+  disclosed and was not changed.
+- [x] Build and hash-verify local candidate
+  `cafe-inventory-20261128-c22bbcee38af`. Its extracted API, matching
+  contracts, and POS started against a separate temporary local database;
+  all 74 migrations applied, API readiness and POS returned 200, auth returned
+  401, and the POS release endpoint reported the candidate ID with no-store.
+  The temporary runtime and database were removed. Node version, lockfile,
+  and API/POS/contracts package manifests match the live VPS. The archive
+  and all 372 payload hashes were verified in a protected VPS staging
+  directory; it has not been activated or approved.
+- [x] Rehearse a database read-only maintenance fence in an isolated local
+  database. Existing sessions retained write access until terminated; new SQL
+  and Prisma writes were blocked. Prisma applied all 74 migrations only when
+  the connection URL included the explicit read-write option. Resetting the
+  database setting restored read-write for new sessions. The reusable rehearsal
+  is `apps/api/test/verify-cutover-fence.ts`. The production API role is a
+  superuser, so this fence is an operational control, not a security boundary.
+- [x] Rehearse one transaction-preserving recovery path on synthetic local
+  data: a sale and settlement survived a later fence and an audited physical
+  recount corrected stock. Arbitrary schema or historical-cost corruption
+  still requires a separately reviewed correction; the old runtime must not
+  be restarted against the reset database.
+- [x] Implement the user's chosen open-order treatment: keep the pre-epoch
+  cutoff and orders open; exclude older orders from count review and warn that
+  later preparation requires another count. A database regression confirms
+  older unpaid and partially paid orders do not deduct after settlement, and
+  current-epoch incomplete costing still blocks a count. All 72 POS workspace
+  tests pass. Do not close or delete orders as part of the reset.
+- [x] Build and stage replacement candidate
+  `cafe-inventory-20261128-a61ff3f336c7`; all 373 files matched its manifest on
+  the VPS. Its isolated API/POS smoke test and 74 migrations passed. The earlier
+  `cafe-inventory-20261128-c22bbcee38af` artifact is superseded and must not be
+  activated. The replacement remains staged and inactive.
+- [x] The user approved the dry-run report on 28 November 2026. The candidate
+  archive and local source fingerprint were reverified after approval.
+- [x] On 28 November the user approved the dry run and confirmed the maintenance
+  window. Fresh fenced full and inventory backups were decoded; the full backup
+  was restored into an isolated local database and matched all 33 captured table
+  counts and both financial controls. Seven forward migrations completed.
+- [x] The new epoch began at `2026-11-28T16:10:06.856Z`. All 186 prior balances
+  matched the fenced archive and all 88 active ingredients were uninitialized.
+  The installed API's read-only stock-list function returned unknown quantity,
+  value and last verification for all 88 active ingredients.
+  All 1,224 prior consumptions, including 146 pending, were marked legacy;
+  protected counts and financial controls matched at the fenced boundary.
+- [x] Activated `cafe-inventory-20261128-a61ff3f336c7`; all 373 runtime files
+  matched the manifest. Direct and public API/POS/menu probes and the POS proxy
+  passed. The user reports that café-device order entry, a real payment and
+  receipt printing work. A later read-only database check independently found a
+  new order and unreversed settlement after reopening, with no new inventory
+  movement while all active ingredients remained uninitialized. Complete suites
+  passed 375 API and 303 POS tests.
+- Left: management should register each physical opening count independently.
+  Pre-epoch open orders remain ineligible for new-period deductions; recount
+  affected ingredients if those orders are prepared after their counts. Keep
+  the verified boundary backups and use forward repair or a targeted recount
+  for later issues without overwriting intervening sales.
+
+## Coordinated follow-up release — mixed-period safeguards (28 November 2026)
+
+- [x] Verify the live release `cafe-inventory-20261128-a61ff3f336c7`, all 74
+  migrations current, and API, POS, web, Nginx, public menu, and public POS
+  healthy. The opening-movement migration in this checkout is already applied;
+  this follow-up requires no production migration, reset, or seed.
+- [x] Pass the full isolated API suite, all 303 POS tests, all 46 contracts
+  tests, and API/POS/contracts typechecks. Rebuild contracts before runtime
+  builds; `git diff --check` passes.
+- Left: commit and push the unpublished source and follow-up fixes, build and
+  hash the coordinated API/contracts/POS artifact, validate fresh database and
+  runtime rollback backups, upload and verify staging, then activate and probe
+  the release. Preserve the inventory-boundary archives and production uploads;
+  café-device acceptance remains a separate follow-up.
 
 ## Local POS follow-up — recipe picker cleanup (26 November 2026)
 
