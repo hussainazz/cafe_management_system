@@ -189,7 +189,8 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
   app.post("/admin/settings/inventory/activate", { ...settingsRead, schema: { ...settingsRead.schema, body: zodToJsonSchema(z.object({}).strict()) } }, async (request) => {
     const row = await app.prisma.$transaction(async (tx) => {
       await tx.cafeSettings.createMany({ data: [{ tableSeatingLimitMinutes: null }], skipDuplicates: true });
-      const activated = await tx.cafeSettings.updateMany({ where: { singletonKey: true, inventoryActivatedAt: null }, data: { inventoryActivatedAt: new Date(), updatedById: request.authenticatedUser!.id } });
+      const activatedAt = new Date();
+      const activated = await tx.cafeSettings.updateMany({ where: { singletonKey: true, inventoryActivatedAt: null }, data: { inventoryActivatedAt: activatedAt, inventoryTrackingEpochStartedAt: activatedAt, updatedById: request.authenticatedUser!.id } });
       const current = await tx.cafeSettings.findUniqueOrThrow({ where: { singletonKey: true } });
       if (activated.count) await audit(tx, "ACTIVATE_INVENTORY", "CAFE_SETTINGS", current.id, current, request);
       return current;
