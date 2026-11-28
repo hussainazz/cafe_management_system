@@ -925,3 +925,64 @@ The first activation attempt restored the previous POS runtime when the
 for service and endpoint readiness, the retry activated successfully in 6.2
 seconds. No API, web, database, payment, checkout, print, or product-image data
 was changed by this POS-only activation.
+
+## Independent inventory epoch and coordinated release — 28 November 2026
+
+The user approved the dry run and confirmed a maintenance window. Activated
+`cafe-inventory-20261128-a61ff3f336c7` at `2026-11-28T16:19:31.316Z`, after
+applying the seven forward migrations from
+`20261127100000_independent_ingredient_tracking` through
+`20261128150000_opening_movement_per_count_line`. The release uses base commit
+`a612ce414d17251b0c2804df461ea17cd79cd3c2` plus source fingerprint
+`a61ff3f336c709d54a47d527be35434e247e0a8399675d45ad92b8c89d80dc7f`;
+its 373 installed files matched the manifest and archive SHA-256
+`e8109cab678c26c6c2b9eb71c76a203855b2d2907ed7a1cc2d82a38e23d65a93`.
+The prior POS release was `pos-20261126-aeb663f`; the prior API and contracts
+matched `cafe-20261125-0737cb8`. The active manifest records the coordinated
+replacement. Runtime product uploads and environment files were not transferred.
+
+The fenced boundary full backup is
+`/opt/cafe-menu-release-backups/inventory-baseline-20261128T160543Z.dump`,
+SHA-256 `d4425d17c0fda1c47850e84c720fd01c488aa32a3cc16f90f76c449dfa10f555`;
+the targeted archive is
+`/opt/cafe-menu-release-backups/inventory-targeted-20261128T160543Z.dump`,
+SHA-256 `7edfbb3054cc403a0f1326b3b31fc20ff9ed724040658fd5182021dd0ebedffe`.
+Both are mode 600 and passed full decoding. An independent local full-backup
+copy passed SHA-256 verification and a restore into an isolated local test
+database, matching 33 fenced table counts and two financial controls. Protected
+boundary controls matched after migration. No inventory-history rows were
+deleted. The earlier full and targeted backups and the code-only runtime archive
+remain protected; the old runtime must not be started against the new epoch.
+
+The new epoch is `2026-11-28T16:10:06.856Z`; permanent master activation
+remains `2026-11-25T11:32:26.990Z`. All 186 old balance rows matched their
+archived copies exactly. All 88 active ingredients were uninitialized in the
+post-cutover check. The installed API's stock-list function returned null
+quantity, value, unit cost, tracking start and last verification for all 88
+active ingredients through a read-only connection. All 1,224 prior consumptions, including 146 pending, were
+marked legacy. At the fenced boundary, 5,352 orders, 10,279 order items,
+5,371 payments, 5,320 settlements, 202 products, 186 stock items, 107 recipes,
+one purchase and line, and four users were preserved. Actual counts can change
+after service resumes. Existing open orders before the epoch do not automatically
+deduct; staff must recount affected ingredients if prepared after a count.
+
+The old API was stopped, then a tested temporary systemd condition prevented
+restart because a runtime mask was overridden by the persistent unit file.
+A database read-only default blocked ordinary writes; no other sessions were
+present at the fence. After migration, the replacement API and POS proxy passed
+readiness while fenced. An initial reopening check falsely rejected a valid
+`no-store` header because the check treated header names as case-sensitive; it
+stopped the API and restored the fence. The corrected check reopened the new
+release. Database read-only settings were returned to their prior state.
+
+API, POS, web and Nginx were active; direct and public menu/POS, API readiness,
+POS proxy and release probes passed, and unauthenticated auth returned 401.
+The POS release endpoint returned the expected ID and no-store policy. The user
+reported that café-device order entry, a real payment and receipt printing work.
+A later read-only check observed one new order and unreversed settlement after
+reopening, while all 88 active ingredients remained uninitialized and no new
+inventory movement existed. Receipt printing is user-reported acceptance. The
+full local API suite passed 375 tests and the POS suite passed 303. Recovery
+after new business activity must preserve intervening transactions: take a fresh
+backup and use a reviewed forward repair or an audited physical recount where
+appropriate, never an unqualified restore of the older full backup.
