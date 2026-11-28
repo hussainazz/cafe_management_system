@@ -183,9 +183,9 @@ production migration, release, or physical stock activation.
   `ecaa52770e7152db199bfeae45dde272949ac36c`.
 - [x] Build `cafe-inventory-20261128-446f0f2bf090` from source commit
   `446f0f2bf09013726decbef2a432559c294283fd`. Contracts, Prisma client, API,
-  and POS production builds passed. The 409-file artifact is 16,903,748 bytes
+  and POS production builds passed. The 373-file artifact is 8,943,524 bytes
   with SHA-256
-  `e9123b3d55984054069fae06e509d83236d631e1e0db1bcc207890c69dc2310d`; the POS
+  `dd1b6eb51ef7b1dcadc598fbba62952f21d9775307c7bd3feebd056aeaf5312c`; the POS
   build ID matches and all payload hashes verify. It contains all 74 migrations
   and needs no migration application.
 - [x] Capture pre-release PostgreSQL 17.11 backup
@@ -198,11 +198,12 @@ production migration, release, or physical stock activation.
   `f00bda891b7689f77ba3b1285ce95d004bbb8e51a0a3aad52ca6dc8e1426d7d8`).
 - [x] Upload the archive and manifest to
   `/opt/cafe-menu-release-staging/cafe-inventory-20261128-446f0f2bf090/`.
-  The remote staged payload matches all 409 manifest hashes and the POS build
+  The remote staged payload matches all 373 manifest hashes and the POS build
   ID; secrets, uploads, `node_modules`, web output, and Next dev/cache files are
-  absent.
-- Left: activate API/contracts/POS from the verified payload and probe direct
-  and public routes, services, logs, and release identity. Preserve the
+  absent. API, contracts, and schema hashes match the active runtime; only POS
+  build files differ.
+- Left: activate the verified POS build, update the release manifest, and probe
+  direct and public routes, services, logs, and release identity. Preserve the
   inventory-boundary archives and production uploads; café-device acceptance
   remains a separate follow-up.
 
