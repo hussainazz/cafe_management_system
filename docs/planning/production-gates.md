@@ -986,3 +986,53 @@ full local API suite passed 375 tests and the POS suite passed 303. Recovery
 after new business activity must preserve intervening transactions: take a fresh
 backup and use a reviewed forward repair or an audited physical recount where
 appropriate, never an unqualified restore of the older full backup.
+
+## Mixed-period safeguards POS follow-up — 28 November 2026
+
+Activated `cafe-inventory-20261128-446f0f2bf090` at
+`2026-11-28T18:05:21Z`. Its runtime source commit is
+`446f0f2bf09013726decbef2a432559c294283fd`, with source fingerprint
+`1bdba4c707cd1eeffabace24a52bd364739af91ae968600523b9dc49c2a561ab`. The
+release artifact is
+`/opt/cafe-menu-release-staging/cafe-inventory-20261128-446f0f2bf090/cafe-inventory-20261128-446f0f2bf090.tar.gz`,
+SHA-256
+`dd1b6eb51ef7b1dcadc598fbba62952f21d9775307c7bd3feebd056aeaf5312c`
+(8,943,524 bytes; 373 manifest-listed files). The artifact contains all
+pending tracked changes that were committed and pushed. Untracked developer
+artifacts `json` and `outputs/` were left outside the commits and release.
+
+This is a POS-only runtime change. API, contracts, schema, and migration
+payloads match the preceding active runtime, so only `cafe-pos.service` was
+restarted. The POS `.next/BUILD_ID`, staged and installed file hashes, direct
+`/pos/release`, public `/pos/release`, and active manifest all identify the new
+release. All 373 staged and installed payload files match the manifest.
+
+The staged Prisma status showed all 74 migrations current before activation;
+the release declares `schemaChanged: false` and no new migrations. No migration
+was applied, and no database reset or seed ran. The validated pre-release
+PostgreSQL 17.11 backup is
+`/opt/cafe-menu-release-backups/cafe-db-before-cafe-inventory-20261128-446f0f2bf090.dump`
+(479 restore-list entries, full decode passed; SHA-256
+`b0035945d396675586401771d7e8bede2aba63f9b1c894b02318e0c90eacce7a`). The
+code rollback archive is
+`/opt/cafe-menu-release-backups/rollback-before-cafe-inventory-20261128-446f0f2bf090.tar.gz`
+(374 entries; SHA-256
+`f00bda891b7689f77ba3b1285ce95d004bbb8e51a0a3aad52ca6dc8e1426d7d8`). The
+independent inventory epoch full and targeted backups remain preserved. The
+old API runtime must not be restored against the new inventory epoch.
+
+Direct API readiness and direct POS page/release checks returned HTTP 200.
+Public `/pos/release`, `/pos`, `/menu`, and `/pos/api/v1/health/ready` returned
+HTTP 200; the POS release response reports the new ID with
+`private, no-store, max-age=0`, and all 10 referenced POS static assets returned
+HTTP 200. API, POS, web, and Nginx are active with zero restarts. The POS
+error-level journal query had no entries in the 10 minutes after activation.
+
+The VPS product-image directory remains at 32 files / 5,759,237 bytes with
+unchanged tree SHA-256
+`095ef326e10251e3b8f228b7d1f9dd5c20ec765dae5a40e330a2d8ebc6d8366c`. The
+active release manifest at `/opt/cafe-menu/release-manifest.json` records the
+new release, previous release `cafe-inventory-20261128-a61ff3f336c7`, artifact,
+backup and rollback identities, service state, route checks, migration state,
+and upload fingerprint. Café-device browser and mixed-period inventory
+workflow acceptance remains open.
