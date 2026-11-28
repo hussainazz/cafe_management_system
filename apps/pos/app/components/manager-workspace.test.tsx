@@ -50,7 +50,7 @@ describe("ManagerWorkspace", () => {
     fireEvent.click(await screen.findByRole("button", { name: "مدیریت انبار" }));
     fireEvent.click(await screen.findByRole("button", { name: "خریدها" }));
     expect(await screen.findByRole("heading", { name: "پیش‌نویس خرید" }, { timeout: 5000 })).toBeTruthy();
-    expect(screen.getByText(/تا فعال‌سازی گردش موجودی/)).toBeTruthy();
+    expect(screen.getByText(/تا فعال‌سازی کسر مواد/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "دستور تهیه و هزینه" }));
     expect(api.readInventoryRecipes).toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "تحلیل و گزارش" }));
@@ -88,7 +88,7 @@ describe("ManagerWorkspace", () => {
   it("shows the real inventory turnover state to Cashier without loading café Settings", async () => {
     api.readInventoryStatus.mockResolvedValue({ ok: true, data: true });
     render(<ManagerWorkspace section="inventory" role="CASHIER" menuOpen={false} onOpenMenu={vi.fn()} />);
-    expect(await screen.findByText("گردش موجودی فعال است")).toBeTruthy();
+    expect(await screen.findByText("کسر مواد سفارش‌ها فعال است")).toBeTruthy();
     expect(api.readInventoryStatus).toHaveBeenCalledTimes(1);
     expect(api.readStaffCatalog).toHaveBeenCalledTimes(1);
     expect(api.readManagerCatalog).not.toHaveBeenCalled();
@@ -139,15 +139,15 @@ describe("ManagerWorkspace", () => {
     api.readManagerSettings.mockResolvedValueOnce({ ok: true, data: inactive }).mockResolvedValue({ ok: true, data: { ...inactive, inventoryActivatedAt: "2026-10-15T00:00:00.000Z" } });
     api.activateInventory.mockResolvedValue({ ok: true });
     render(<ManagerWorkspace section="settings" menuOpen={false} onOpenMenu={vi.fn()} />);
-    const toggle = await screen.findByRole("checkbox", { name: "فعال‌سازی گردش موجودی و کسر مواد سفارش‌ها" });
+    const toggle = await screen.findByRole("checkbox", { name: "فعال‌سازی کسر مواد سفارش‌ها از موجودی" });
     expect((toggle as HTMLInputElement).checked).toBe(false);
     fireEvent.click(toggle);
     expect(await screen.findByRole("dialog")).toBeTruthy();
     expect(api.activateInventory).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "تأیید" }));
     await waitFor(() => expect(api.activateInventory).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect((screen.getByRole("checkbox", { name: "فعال‌سازی گردش موجودی و کسر مواد سفارش‌ها" }) as HTMLInputElement).disabled).toBe(true));
-    expect((screen.getByRole("checkbox", { name: "فعال‌سازی گردش موجودی و کسر مواد سفارش‌ها" }) as HTMLInputElement).checked).toBe(true);
+    await waitFor(() => expect((screen.getByRole("checkbox", { name: "فعال‌سازی کسر مواد سفارش‌ها از موجودی" }) as HTMLInputElement).disabled).toBe(true));
+    expect((screen.getByRole("checkbox", { name: "فعال‌سازی کسر مواد سفارش‌ها از موجودی" }) as HTMLInputElement).checked).toBe(true);
   });
 
   it("opens the Manager inventory workspace and loads its inventory data", async () => {
@@ -156,6 +156,7 @@ describe("ManagerWorkspace", () => {
     fireEvent.click(await screen.findByRole("button", { name: "خریدها" }));
     expect(await screen.findByRole("heading", { name: "پیش‌نویس خرید" }, { timeout: 5000 })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "شمارش انبار" }));
+    fireEvent.click(screen.getByText("پیش‌نویس و شمارش‌های ثبت‌شده"));
     await waitFor(() => expect(api.readInventoryCounts).toHaveBeenCalledTimes(1));
     fireEvent.click(screen.getByRole("button", { name: "تحلیل و گزارش" }));
     fireEvent.click(screen.getByRole("button", { name: "سود ناخالص" }));
