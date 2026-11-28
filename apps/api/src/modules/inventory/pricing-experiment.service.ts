@@ -312,6 +312,12 @@ async function consumptionsForDates(prisma: PrismaClient, dates: string[]) {
   return [...latestByOrder.values()];
 }
 
+function assertCompatibleInventoryPeriods(rows: Array<{ isLegacy: boolean }>) {
+  if (rows.some((row) => row.isLegacy) && rows.some((row) => !row.isLegacy)) {
+    fail(422, ErrorCodes.BUSINESS_RULE_VIOLATION, "Pricing reports cannot combine legacy and current inventory cost periods.");
+  }
+}
+
 function summarize(consumptions: any[], dates: string[], targets: ExperimentTarget[]): PeriodAggregate {
   const bounds = rangeOfDates(dates);
   const groupMap = new Map<string, ProductGroup>();
@@ -732,6 +738,7 @@ export async function pricingExperimentReport(prisma: PrismaClient, experimentId
   const [beforeRows, afterRows] = await Promise.all([
     consumptionsForDates(prisma, dates.before), consumptionsForDates(prisma, dates.after),
   ]);
+  assertCompatibleInventoryPeriods([...beforeRows, ...afterRows]);
   const before = summarize(beforeRows, dates.before, targets);
   const after = summarize(afterRows, dates.after, targets);
   const beforeMetrics = periodMetrics(before); const afterMetrics = periodMetrics(after);
@@ -769,6 +776,7 @@ export async function pricingExperimentReport(prisma: PrismaClient, experimentId
   const discountRateBefore = before.netRevenue === 0n ? null : percent(before.orderDiscount + before.itemDiscount, before.netRevenue);
   const discountRateAfter = after.netRevenue === 0n ? null : percent(after.orderDiscount + after.itemDiscount, after.netRevenue);
   const qualityFlags: { code: string; severity: "INFO" | "WARNING" | "BLOCKER"; messageFa: string }[] = [];
+  if ([...beforeRows, ...afterRows].some((row) => row.isLegacy)) qualityFlags.push({ code: "LEGACY_INVENTORY_PERIOD", severity: "WARNING", messageFa: "بهای این گزارش به دوره‌ی قدیم موجودی تعلق دارد و مبنای دوره‌ی جدید نیست." });
   if (!dates.after.length) qualityFlags.push({ code: "NO_COMPLETE_POST_DAYS", severity: "BLOCKER", messageFa: "پس از تاریخ تغییر، روز کامل قابل مقایسه ثبت نشده است." });
   if (noEligibleOrders) qualityFlags.push({ code: "NO_ELIGIBLE_ORDERS", severity: "BLOCKER", messageFa: "در دو بازه‌ی مقایسه‌شده سفارش واجد شرایطی ثبت نشده است." });
   if (dates.after.length < comparisonDays) qualityFlags.push({ code: "POST_PERIOD_INCOMPLETE", severity: "WARNING", messageFa: `از ${comparisonDays} روز درخواستی، ${dates.after.length} روز هم‌روزِ هفته با بازه‌ی پیش از تغییر قابل استفاده است.` });
@@ -858,6 +866,7 @@ function scenarioLineAdjustment(row: any, rules: PricingScenarioRequest["rules"]
 export async function simulatePricingScenario(prisma: PrismaClient, input: PricingScenarioRequest) {
   const { dates } = scenarioPeriods(input.fromDate, input.toDate);
   const consumptions = await consumptionsForDates(prisma, dates);
+  assertCompatibleInventoryPeriods(consumptions);
   const summary = summarize(consumptions, dates, []);
   const sourceMetrics = periodMetrics(summary);
   const productIds = [...new Set(input.rules.flatMap((rule) => rule.productId ? [rule.productId] : []))];
@@ -945,6 +954,7 @@ export async function simulatePricingScenario(prisma: PrismaClient, input: Prici
     source: sourceMetrics,
     scenarios,
     assumptions: [
+      ...(consumptions.some((row) => row.isLegacy) ? ["بهای این شبیه‌سازی به دوره‌ی قدیم موجودی تعلق دارد و مبنای دوره‌ی جدید نیست."] : []),
       "بازه‌ی مبنا شامل روزهای کامل در منطقه‌ی زمانی تهران است؛ روز جاریِ ناقص حذف می‌شود.",
       "قیمت فرضی به قیمت تحقق‌یافته‌ی هر واحد افزوده می‌شود؛ نرخ تخفیف، ترکیب گزینه‌ها و بهای مواد ثابت می‌ماند.",
       "حساسیت حجم روی گروه‌های مشمول اعمال می‌شود؛ تغییر سفارش یکتا یا رفتار مشتری از آن استنباط نمی‌شود.",
