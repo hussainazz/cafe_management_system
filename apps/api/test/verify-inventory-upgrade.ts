@@ -66,6 +66,12 @@ try {
       VALUES ('20000000-0000-4000-8000-000000000091', 125.5, 25100, '2026-10-07T08:00:00.000Z', CURRENT_TIMESTAMP);
       INSERT INTO "cafe_settings" ("id", "inventoryActivatedAt", "updatedAt")
       VALUES ('30000000-0000-4000-8000-000000000091', '2026-10-01T08:00:00.000Z', CURRENT_TIMESTAMP);
+      INSERT INTO "inventory_counts" ("id", "kind", "status", "createdById", "postedAt", "createdAt", "updatedAt")
+      VALUES ('31000000-0000-4000-8000-000000000091', 'OPENING', 'POSTED', '10000000-0000-4000-8000-000000000091', '2026-10-07T08:00:00.000Z', '2026-10-07T08:00:00.000Z', CURRENT_TIMESTAMP);
+      INSERT INTO "inventory_count_lines" ("id", "countId", "stockItemId", "observedQuantity", "observedValueAmount")
+      VALUES ('32000000-0000-4000-8000-000000000091', '31000000-0000-4000-8000-000000000091', '20000000-0000-4000-8000-000000000091', 130.5, 25600);
+      INSERT INTO "inventory_movements" ("id", "stockItemId", "kind", "quantityDelta", "valueDeltaAmount", "inventoryCountLineId", "createdById", "occurredAt")
+      VALUES ('33000000-0000-4000-8000-000000000091', '20000000-0000-4000-8000-000000000091', 'OPENING_COUNT', 130.5, 25600, '32000000-0000-4000-8000-000000000091', '10000000-0000-4000-8000-000000000091', '2026-10-07T08:00:00.000Z');
     `);
     await legacyBalanceClient.query(
       `INSERT INTO "products" ("id", "categoryId", "name", "priceAmount", "preparationDeadlineMinutes", "displayOrder")
@@ -124,6 +130,17 @@ try {
     const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
     try {
       const epoch = new Date(row.new_epoch as string | Date);
+      const opening = await prisma.inventoryCount.create({ data: {
+        kind: "OPENING", status: "POSTED", createdById: "10000000-0000-4000-8000-000000000091", postedAt: epoch, measuredAt: epoch,
+        lines: { create: { stockItemId: "20000000-0000-4000-8000-000000000091", observedQuantity: "100", observedValueAmount: 10_000 } },
+      }, include: { lines: true } });
+      await prisma.inventoryMovement.create({ data: {
+        stockItemId: "20000000-0000-4000-8000-000000000091", kind: "OPENING_COUNT", quantityDelta: "100", valueDeltaAmount: 10_000,
+        inventoryCountLineId: opening.lines[0]!.id, createdById: "10000000-0000-4000-8000-000000000091", occurredAt: epoch,
+      } });
+      if (await prisma.inventoryMovement.count({ where: { stockItemId: "20000000-0000-4000-8000-000000000091", kind: "OPENING_COUNT" } }) !== 2) {
+        throw new Error("The new epoch opening could not coexist with the preserved legacy opening.");
+      }
       await prisma.order.update({ where: { id: "50000000-0000-4000-8000-000000000091" }, data: { createdAt: new Date(epoch.getTime() + 1_000) } });
       await prisma.inventoryBalance.update({ where: { stockItemId: "20000000-0000-4000-8000-000000000091" }, data: { quantityOnHand: "100", carryingValueAmount: 10_000, trackingStartedAt: epoch } });
       await prisma.orderConsumptionComponent.create({ data: {
@@ -147,7 +164,7 @@ try {
   }
 
   passed = true;
-  console.info(`Inventory migration upgrade passed on cafe_management_test: ${inventoryEpochMigration} earlier migrations plus the independent inventory migration set applied; category, populated legacy balance, pending legacy sale, consumption snapshot, and movement were preserved, and the legacy sale was excluded from component retry.`);
+  console.info(`Inventory migration upgrade passed on cafe_management_test: ${inventoryEpochMigration} earlier migrations plus the independent inventory migration set applied; legacy balances, opening movements, and pending sales were preserved, a new opening coexisted with its legacy predecessor, and the legacy sale was excluded from component retry.`);
 } finally {
   await rm(temporaryDirectory, { recursive: true, force: true });
   if (!passed) {
