@@ -27,12 +27,17 @@ import { requireRole } from "../auth/permissions.js";
 import { preparationItems, type PreparationItem } from "./bar-ticket.js";
 import { assertNoTerminalReservation } from "./terminal-reservation.js";
 import { allocationAmountForQuantity, calculatedDiscount, catalogSaleDiscountAmount, discountedFinalAmount, paymentStatusForBalance } from "./order-calculations.js";
-import { cancelAndRestoreOrderInventory, recognizeOrderFullPayment, recognizeStaffConsumption, updateOrderCostingSnapshots } from "../inventory/inventory.service.js";
+import { cancelAndRestoreOrderInventory, lockOrderCostingSnapshotDependencies, recognizeOrderFullPayment, recognizeStaffConsumption, updateOrderCostingSnapshots } from "../inventory/inventory.service.js";
 
 const CREATE_ORDER_OPERATION = "CREATE_ORDER";
 const RECORD_SETTLEMENT_OPERATION = "RECORD_SETTLEMENT";
 const EDIT_SETTLEMENT_OPERATION = "EDIT_SETTLEMENT";
 const IDEMPOTENCY_RETENTION_MS = 24 * 60 * 60 * 1_000;
+const INVENTORY_COUNT_REVIEW_LOCK_KEY = "inventory-count-review";
+
+export async function lockInventoryCountReviewShared(transaction: Prisma.TransactionClient) {
+  await transaction.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock_shared(hashtext(${INVENTORY_COUNT_REVIEW_LOCK_KEY}::text))`);
+}
 
 async function lockOperationalKeys(transaction: Prisma.TransactionClient, keys: string[]) {
   for (const key of [...new Set(keys)].sort()) {
@@ -546,10 +551,12 @@ export async function createOrder(
 
   try {
     const creation = await prisma.$transaction(async (transaction) => {
+      await lockInventoryCountReviewShared(transaction);
       if (input.channel === "TABLE") {
         await lockOperationalKeys(transaction, [`table:${input.tableId}`]);
       }
       const productIds = [...new Set(input.items.map((item) => item.productId))];
+      await lockOrderCostingSnapshotDependencies(transaction, productIds);
       const products = await transaction.product.findMany({
         where: { id: { in: productIds } },
         include: {
@@ -771,7 +778,7 @@ const orderDetailInclude = {
   table: { select: { name: true } },
   items: {
     orderBy: { displayOrder: "asc" },
-    include: { options: { orderBy: { id: "asc" } }, product: { select: { systemKey: true } }, _count: { select: { consumptionItems: true } } },
+    include: { options: { orderBy: { id: "asc" } }, product: { select: { systemKey: true } }, _count: { select: { consumptionItems: true, countAbsorptions: true } } },
   },
   packagingAssignments: { include: { packagingItem: { select: { productId: true, productNameSnapshot: true } }, productItem: { select: { productId: true, productNameSnapshot: true } } }, orderBy: { id: "asc" } },
   paymentSettlements: {
@@ -810,7 +817,7 @@ function orderDetailDto(order: OrderDetailRecord) {
       id: item.id,
       productId: item.productId,
       systemKey: item.product.systemKey,
-      hasInventoryHistory: item._count.consumptionItems > 0,
+      hasInventoryHistory: item._count.consumptionItems > 0 || item._count.countAbsorptions > 0,
       productNameSnapshot: item.productNameSnapshot,
       basePriceSnapshot: item.basePriceSnapshot,
       pricingModeSnapshot: item.pricingModeSnapshot,
@@ -936,6 +943,7 @@ export async function listOrders(prisma: PrismaClient, actor: AuthenticatedUser,
 export async function deferOrder(prisma: PrismaClient, actor: AuthenticatedUser, orderId: string, input: { expectedVersion: number; customerName?: string }, requestId: string) {
   requireRole(actor, ["STAFF", "CASHIER", "MANAGER", "DEVELOPER"]);
   return prisma.$transaction(async (tx) => {
+    await lockInventoryCountReviewShared(tx);
     const initial = await tx.order.findUnique({ where: { id: orderId }, select: { tableId: true } });
     await lockOperationalKeys(tx, [`order:${orderId}`, ...(initial?.tableId ? [`table:${initial.tableId}`] : [])]);
     await assertNoTerminalReservation(tx, orderId);
@@ -985,12 +993,21 @@ export async function updateOrder(
 ) {
   requireRole(actor, ["STAFF", "CASHIER", "MANAGER", "DEVELOPER"]);
   return prisma.$transaction(async (transaction) => {
+    await lockInventoryCountReviewShared(transaction);
     await assertNoTerminalReservation(transaction, orderId);
     await lockOperationalKeys(transaction, [`order:${orderId}`]);
     const order = await transaction.order.findUnique({ where: { id: orderId }, include: orderDetailInclude });
     if (!order) throw new ApplicationError(404, ErrorCodes.NOT_FOUND, "The requested order was not found.");
     if (order.state !== OrderState.OPEN) throw new ApplicationError(409, ErrorCodes.INVALID_STATE, "Only open orders can be edited.");
     if (order.version !== input.expectedVersion) throw new ApplicationError(409, ErrorCodes.STALE_VERSION, "The order has changed.");
+    if (order.channel === OrderChannel.TABLE && order.tableId) await lockOperationalKeys(transaction, [`table:${order.tableId}`]);
+    if (input.items || input.addItems || input.itemUpdates?.some((change) => change.quantity !== undefined || change.weightGrams !== undefined)) {
+      await lockOrderCostingSnapshotDependencies(transaction, [
+        ...order.items.map((item) => item.productId),
+        ...(input.items ?? []).map((item) => item.productId),
+        ...(input.addItems ?? []).map((item) => item.productId),
+      ]);
+    }
     if (input.items && order.packagingAssignments.length > 0 && input.packagingAssignments === undefined) {
       throw new ApplicationError(409, ErrorCodes.INVALID_STATE, "Packaging assignments must be retained when replacing order contents.");
     }
@@ -1011,7 +1028,7 @@ export async function updateOrder(
     let retainedOrderItemIds: string[] = [];
     let replacementPackagingProductIds: string[] = [];
     let editsUnpaidItem = false;
-    if (input.items && (order.paymentSettlements.length > 0 || order.items.some((item) => item._count.consumptionItems > 0))) {
+    if (input.items && (order.paymentSettlements.length > 0 || order.items.some((item) => item._count.consumptionItems > 0 || item._count.countAbsorptions > 0))) {
       throw new ApplicationError(409, ErrorCodes.INVALID_STATE, "Order contents cannot be replaced after settlement.");
     }
     const catalogItems = input.items ?? input.addItems;
@@ -1180,6 +1197,16 @@ export async function updateOrder(
     for (const change of input.itemUpdates ?? []) {
       const item = order.items.find((candidate) => candidate.id === change.orderItemId);
       if (!item) throw new ApplicationError(422, ErrorCodes.BUSINESS_RULE_VIOLATION, "An order item does not belong to this order.");
+      if (item._count.consumptionItems > 0
+        && ((change.quantity !== undefined && change.quantity !== item.quantity)
+          || (change.weightGrams !== undefined && change.weightGrams !== item.weightGrams))) {
+        throw new ApplicationError(409, ErrorCodes.INVALID_STATE, "An item with recognized ingredient consumption cannot change quantity or weight. Add extra units as a separate order line.");
+      }
+      if (item._count.countAbsorptions > 0
+        && ((change.quantity !== undefined && change.quantity !== item.quantity)
+          || (change.weightGrams !== undefined && change.weightGrams !== item.weightGrams))) {
+        throw new ApplicationError(409, ErrorCodes.INVALID_STATE, "An item included in a verified inventory count cannot change its quantity or weight.");
+      }
       const allocated = activeAllocations.get(item.id) ?? 0;
       const allocatedAmount = activeAllocatedAmounts.get(item.id) ?? 0;
       const hasActiveAllocation = allocated > 0 || allocatedAmount > 0;
@@ -1200,7 +1227,7 @@ export async function updateOrder(
           throw new ApplicationError(409, ErrorCodes.INVALID_STATE, "Packaging assignments must be updated when removing an assigned order item.");
         }
         const hasSettlementHistory = order.paymentSettlements.some((settlement) => settlement.allocations.some((allocation) => allocation.orderItemId === item.id));
-        if (hasSettlementHistory || item._count.consumptionItems > 0) throw new ApplicationError(409, ErrorCodes.INVALID_STATE, "An item referenced by payment or inventory history cannot be removed.");
+        if (hasSettlementHistory || item._count.consumptionItems > 0 || item._count.countAbsorptions > 0) throw new ApplicationError(409, ErrorCodes.INVALID_STATE, "An item referenced by payment or inventory history cannot be removed.");
         await transaction.orderItemOption.deleteMany({ where: { orderItemId: item.id } });
         await transaction.orderItemCostingSnapshot.deleteMany({ where: { orderItemId: item.id } });
         await transaction.orderItem.delete({ where: { id: item.id } });
@@ -1265,6 +1292,7 @@ export async function updateOrder(
         ...activeAllocations.keys(),
         ...activeAllocatedAmounts.keys(),
         ...order.items.filter((item) => item._count.consumptionItems > 0).map((item) => item.id),
+        ...order.items.filter((item) => item._count.countAbsorptions > 0).map((item) => item.id),
       ]);
       await savePackagingAssignmentChanges(transaction, orderId, resolvedPackagingAssignments, input.items ? [] : previousAssignments, immutablePackagingIds);
     }
@@ -1295,7 +1323,6 @@ export async function updateOrder(
     }
     const paymentStatus = paymentStatusForBalance(order.paidAmount, balanceAmount);
     const closesOrder = editsUnpaidItem && balanceAmount === 0;
-    if (closesOrder && order.channel === OrderChannel.TABLE && order.tableId) await lockOperationalKeys(transaction, [`table:${order.tableId}`]);
     const updated = await transaction.order.updateMany({ where: { id: orderId, version: input.expectedVersion, state: OrderState.OPEN }, data: { subtotalAmount, discountAmount: orderDiscountAmount, ...(input.orderDiscount === undefined ? {} : { discountKind: input.orderDiscount?.kind ?? null, discountValue: input.orderDiscount?.value ?? null, discountReason: input.orderDiscount?.reason ?? null }), totalAmount, balanceAmount, paymentStatus, ...(closesOrder ? { state: OrderState.CLOSED } : {}), version: { increment: 1 } } });
     if (updated.count !== 1) throw new ApplicationError(409, ErrorCodes.STALE_VERSION, "The order has changed.");
     if (input.items || input.addItems || input.itemUpdates?.some((change) => change.quantity !== undefined || change.weightGrams !== undefined)) {
@@ -1333,6 +1360,7 @@ export async function updateOrder(
 export async function transferOrderTable(prisma: PrismaClient, actor: AuthenticatedUser, orderId: string, input: TransferOrderTableRequest, requestId: string) {
   requireRole(actor, ["STAFF", "CASHIER", "MANAGER", "DEVELOPER"]);
   return prisma.$transaction(async (transaction) => {
+    await lockInventoryCountReviewShared(transaction);
     const lockKeys = [`order:${orderId}`];
     const orderForLock = await transaction.order.findUnique({ where: { id: orderId }, select: { tableId: true, channel: true } });
     if (orderForLock?.channel === OrderChannel.TABLE && orderForLock.tableId) lockKeys.push(`table:${orderForLock.tableId}`);
@@ -1390,7 +1418,9 @@ export async function deleteOrder(
 ) {
   requireRole(actor, ["STAFF", "CASHIER", "MANAGER", "DEVELOPER"]);
   return prisma.$transaction(async (transaction) => {
+    await lockInventoryCountReviewShared(transaction);
     await assertNoTerminalReservation(transaction, orderId);
+    await lockOperationalKeys(transaction, [`order:${orderId}`]);
     const order = await transaction.order.findUnique({ where: { id: orderId } });
     if (!order) throw new ApplicationError(404, ErrorCodes.NOT_FOUND, "The requested order was not found.");
     if (order.isStaffConsumption && actor.role !== "CASHIER" && actor.role !== "MANAGER" && actor.role !== "DEVELOPER") throw new ApplicationError(403, ErrorCodes.FORBIDDEN, "Only a manager or developer may remove staff consumption.");
@@ -1398,6 +1428,8 @@ export async function deleteOrder(
       throw new ApplicationError(409, ErrorCodes.INVALID_STATE, "Only open or closed orders can be deleted.");
     }
     if (order.version !== input.expectedVersion) throw new ApplicationError(409, ErrorCodes.STALE_VERSION, "The order has changed.");
+
+    if (order.channel === OrderChannel.TABLE && order.tableId) await lockOperationalKeys(transaction, [`table:${order.tableId}`]);
 
     const deletedAt = new Date();
     await cancelAndRestoreOrderInventory(transaction, orderId, actor.id, deletedAt);
@@ -1509,6 +1541,8 @@ export async function postSettlementInTransaction(
   input: RecordSettlementRequest, idempotencyKey: string, requestId: string, exceptAttemptId?: string,
 ) {
   const { current, allocations, totalAmount } = await planSettlementInTransaction(transaction, orderId, input, exceptAttemptId);
+  if (current.channel === OrderChannel.TABLE && current.tableId) await lockOperationalKeys(transaction, [`table:${current.tableId}`]);
+  await lockOrderCostingSnapshotDependencies(transaction, current.items.map((item) => item.productId));
   const fingerprint = requestFingerprint({ orderId, ...input });
   const recordedAt = new Date();
   const settlement = await transaction.paymentSettlement.create({
@@ -1593,6 +1627,7 @@ export async function recordSettlement(
 
   try {
     const order = await prisma.$transaction(async (transaction) => {
+      await lockInventoryCountReviewShared(transaction);
       await lockOperationalKeys(transaction, [`order:${orderId}`]);
       return (await postSettlementInTransaction(transaction, actor, orderId, input, idempotencyKey, requestId)).order;
     });
@@ -1615,6 +1650,7 @@ export async function recordSettlement(
 export async function reverseSettlement(prisma: PrismaClient, actor: AuthenticatedUser, orderId: string, settlementId: string, input: ReverseSettlementRequest, requestId: string) {
   requireRole(actor, ["STAFF", "CASHIER", "MANAGER", "DEVELOPER"]);
   return prisma.$transaction(async (transaction) => {
+    await lockInventoryCountReviewShared(transaction);
     const tableAssignment = await transaction.order.findUnique({ where: { id: orderId }, select: { tableId: true, channel: true } });
     await lockOperationalKeys(transaction, ["order:" + orderId, ...(tableAssignment?.channel === OrderChannel.TABLE && tableAssignment.tableId ? ["table:" + tableAssignment.tableId] : [])]);
     await assertNoTerminalReservation(transaction, orderId);
@@ -1677,6 +1713,7 @@ export async function editSettlement(
 
   try {
     const order = await prisma.$transaction(async (transaction) => {
+      await lockInventoryCountReviewShared(transaction);
       const original = await transaction.paymentSettlement.findUnique({
         where: { id: settlementId },
         include: { order: { include: orderDetailInclude }, allocations: true, payments: true, reversal: true },
