@@ -152,6 +152,7 @@ export function InventoryOverview({
                       <strong>{item?.name ?? "نام کالا در دسترس نیست"}</strong>
                       <small>
                         {inventoryMovementLabels[movement.kind] ?? "تغییر موجودی"} ·{" "}
+                        {movement.isLegacy ? "دوره‌ی قدیم موجودی · " : ""}
                         {new Date(movement.occurredAt).toLocaleString("fa-IR", {
                           timeZone: "Asia/Tehran",
                           dateStyle: "short",
