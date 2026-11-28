@@ -92,7 +92,7 @@ export function InventoryNumberInput({
 
 type PickerOption = { id: string; name: string };
 
-type ProductLinkedRecipe = { linkedProductIds?: string[] };
+type ProductLinkedRecipe = { linkedProductIds?: string[] | undefined };
 
 export function recipePickerName(name: string) {
   return name.replace(/ (?:[a-f0-9]{6}|base)(?= (?:بیرون‌بر)?(?: \(بایگانی‌شده\))?$)/i, "");
